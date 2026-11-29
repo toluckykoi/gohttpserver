@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/codeskyblue/gohttpserver/internal/auth"
 	storedb "github.com/codeskyblue/gohttpserver/internal/store"
 )
 
@@ -23,8 +24,8 @@ func newPerfDavState(t *testing.T) *WebdavAccountState {
 	return st
 }
 
-// 缓存命中的判定方式：把存储的密码哈希破坏掉。若第二次验证仍成功，
-// 必然走的是缓存（真跑 bcrypt 会失败）。
+// 缓存命中应绕过 bcrypt：用同机一次 bcrypt 的耗时作基线，第二次验证必须显著更快。
+// 不能再用“破坏存储哈希仍能登录”来证明缓存——那是密码重置后旧凭据仍有效的漏洞。
 func TestRound9CredCacheAvoidsBcrypt(t *testing.T) {
 	st := newPerfDavState(t)
 	acc, pw, err := st.CreateAccount(CreateAccountRequest{Remark: "cache"}, "admin")
@@ -33,14 +34,32 @@ func TestRound9CredCacheAvoidsBcrypt(t *testing.T) {
 	}
 	t.Cleanup(func() { st.DeleteAccount(acc.ID) })
 
-	if _, ok := st.lookupCredCache("admin", pw); ok {
+	if _, _, ok := st.lookupCredCache("admin", pw); ok {
 		t.Fatal("cache should be empty before any successful verify")
 	}
 	if _, ok := st.VerifyWebdav("admin", pw); !ok {
 		t.Fatal("first verify should succeed")
 	}
 
-	// 破坏存储哈希：缓存命中路径不读哈希，仍应成功。
+	// 同机 bcrypt 基线，避免固定阈值在慢机器上误报。
+	bcryptStart := time.Now()
+	if _, err := auth.Generate("cache-baseline"); err != nil {
+		t.Fatal(err)
+	}
+	bcryptCost := time.Since(bcryptStart)
+
+	start := time.Now()
+	if _, ok := st.VerifyWebdav("admin", pw); !ok {
+		t.Fatal("second verify should succeed")
+	}
+	if elapsed := time.Since(start); elapsed > bcryptCost/2 {
+		t.Errorf("cache hit took %v, bcrypt baseline %v: likely re-ran bcrypt", elapsed, bcryptCost)
+	}
+	if _, _, ok := st.lookupCredCache("admin", pw); !ok {
+		t.Error("successful verify should populate credential cache")
+	}
+
+	// 哈希变更（密码重置）后，缓存不得继续放行旧密码。
 	st.mu.Lock()
 	for i := range st.data.Accounts {
 		if st.data.Accounts[i].ID == acc.ID {
@@ -48,8 +67,8 @@ func TestRound9CredCacheAvoidsBcrypt(t *testing.T) {
 		}
 	}
 	st.mu.Unlock()
-	if _, ok := st.VerifyWebdav("admin", pw); !ok {
-		t.Error("second verify should hit credential cache (bcrypt bypassed), but failed")
+	if _, ok := st.VerifyWebdav("admin", pw); ok {
+		t.Error("old password must be rejected after stored hash changed")
 	}
 }
 
@@ -98,7 +117,7 @@ func TestRound9CredCacheTTLExpiry(t *testing.T) {
 		st.credCache[k] = e
 	}
 	st.credMu.Unlock()
-	if _, ok := st.lookupCredCache("admin", pw); ok {
+	if _, _, ok := st.lookupCredCache("admin", pw); ok {
 		t.Error("expired cache entry must not hit")
 	}
 	// 过期后慢路径重验仍成功（密码本身没变）。

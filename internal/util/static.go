@@ -2,9 +2,24 @@ package util
 
 import (
 	"compress/gzip"
+	"io"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 )
+
+// gzipWriterPool 复用压缩器：每次 NewWriterLevel 会分配约 1MB（defLate 状态 +
+// 哈希表），SPA 首次加载要压数十个 JS/CSS，池化后热路径几乎零分配。
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		gz, err := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		if err != nil {
+			return nil
+		}
+		return gz
+	},
+}
 
 var compressibleExt = []string{".js", ".mjs", ".css", ".html", ".svg", ".json", ".map", ".txt", ".ico"}
 
@@ -35,15 +50,30 @@ func StaticAssets(next http.Handler) http.Handler {
 			return
 		}
 
-		gz, err := gzip.NewWriterLevel(w, gzip.BestSpeed)
-		if err != nil {
-			next.ServeHTTP(w, r)
-			return
+		var gz *gzip.Writer
+		if pooled, ok := gzipWriterPool.Get().(*gzip.Writer); ok && pooled != nil {
+			gz = pooled
+			gz.Reset(w)
+		} else {
+			var err error
+			gz, err = gzip.NewWriterLevel(w, gzip.BestSpeed)
+			if err != nil {
+				next.ServeHTTP(w, r)
+				return
+			}
 		}
-		defer gz.Close()
+		defer func() {
+			gz.Reset(io.Discard)
+			gzipWriterPool.Put(gz)
+		}()
 
 		gw := &gzipResponseWriter{ResponseWriter: w, gz: gz}
 		next.ServeHTTP(gw, r)
+		// 仅当 handler 真正开始响应（写过状态码）时才关闭 gzip：
+		// 否则 Close 会把空 gzip 流的字节写进一个没有 Content-Encoding 的空响应。
+		if gw.headerSet {
+			_ = gz.Close()
+		}
 	})
 }
 
@@ -52,11 +82,29 @@ func isHashedAsset(p string) bool {
 	return strings.Contains(p, "/assets/")
 }
 
-// acceptsGzip 简单检查 Accept-Encoding：列出 gzip 的客户端唯一现实中的拒绝方式是 "gzip;q=0"。
+// acceptsGzip 解析 Accept-Encoding，仅当 gzip 的 q 值大于 0 时接受。
+// 注意不能按 "q=0" 子串判断：那会把 "gzip;q=0.5" 也误判为拒绝。
 func acceptsGzip(header string) bool {
 	for _, part := range strings.Split(header, ",") {
 		part = strings.TrimSpace(part)
-		if strings.HasPrefix(part, "gzip") && !strings.Contains(part, "q=0") {
+		if part == "" {
+			continue
+		}
+		params := strings.Split(part, ";")
+		if !strings.EqualFold(strings.TrimSpace(params[0]), "gzip") {
+			continue
+		}
+		q := 1.0
+		for _, param := range params[1:] {
+			param = strings.TrimSpace(param)
+			if len(param) < 3 || (param[0] != 'q' && param[0] != 'Q') || param[1] != '=' {
+				continue
+			}
+			if v, err := strconv.ParseFloat(strings.TrimSpace(param[2:]), 64); err == nil {
+				q = v
+			}
+		}
+		if q > 0 {
 			return true
 		}
 	}
@@ -92,6 +140,11 @@ func (w *gzipResponseWriter) Write(b []byte) (int, error) {
 
 // Flush 先刷 gzip writer 再刷底层，保证流式响应及时送达。
 func (w *gzipResponseWriter) Flush() {
+	// gz 直接写在底层 ResponseWriter 上，必须先经过 WriteHeader 设置 Content-Encoding，
+	// 否则 gzip 字节会在没有任何压缩头的情况下到达客户端。
+	if !w.headerSet {
+		w.WriteHeader(http.StatusOK)
+	}
 	_ = w.gz.Flush()
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()

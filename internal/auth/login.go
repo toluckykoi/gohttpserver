@@ -65,6 +65,9 @@ type LoginState struct {
 
 	// defaultPwdKnown 缓存 isDefaultPassword 的判定结果，凭据变化即失效。
 	defaultPwdKnown atomic.Int32
+	// credVersion 在每次凭据失效时递增；isDefaultPassword 只在版本未变时写回，
+	// 避免「快照→bcrypt→Store」与并发改密交错时把过期结果永久写入缓存。
+	credVersion atomic.Uint64
 
 	rateLimitMu       sync.Mutex
 	loginAttempts     map[string]*loginAttempt // 键为客户端 IP
@@ -76,6 +79,7 @@ type LoginState struct {
 
 type loginAttempt struct {
 	count       int
+	inflight    int // 已通过检查、正在执行 bcrypt 的并发请求数，防止 check-then-act 绕过
 	lastFail    time.Time
 	lockedUntil time.Time
 }
@@ -173,6 +177,10 @@ func lockedLoginCredentials() *loginCredentials {
 	}
 }
 
+// dummyLoginPasswordHash 是随机口令的合法 bcrypt 哈希，仅用于用户名错误时
+// 消耗与真实校验相当的时间；任何输入都不会匹配。
+const dummyLoginPasswordHash = "$2a$10$1BR0aCkd9ZCDDvzGHotGw.MlJZudjokYFd/dG8KGP3lUP6l7N.ypC"
+
 func (s *LoginState) verify(username, password string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -181,6 +189,8 @@ func (s *LoginState) verify(username, password string) bool {
 	}
 
 	if username != s.creds.Username {
+		// 用户名错误也执行一次完整 bcrypt，避免响应时间泄露改名后的管理员用户名。
+		_ = NewPasswordHashFromStored(dummyLoginPasswordHash).Verify(password, nil)
 		return false
 	}
 
@@ -219,6 +229,7 @@ func (s *LoginState) isDefaultPassword() bool {
 		return false
 	}
 
+	version := s.credVersion.Load()
 	s.mu.RLock()
 	var username, storedHash string
 	if s.creds != nil {
@@ -234,6 +245,10 @@ func (s *LoginState) isDefaultPassword() bool {
 		ph := NewPasswordHashFromStored(storedHash)
 		result = ph.IsDefaultPassword()
 	}
+	// 判定期间凭据若已变化（version 改变），丢弃本次结果，交由下一次请求重算。
+	if s.credVersion.Load() != version {
+		return result
+	}
 	if result {
 		s.defaultPwdKnown.Store(defaultPwdTrue)
 	} else {
@@ -244,6 +259,8 @@ func (s *LoginState) isDefaultPassword() bool {
 
 // invalidateDefaultPasswordCache 在凭据变化后丢弃缓存的默认密码判定。
 func (s *LoginState) invalidateDefaultPasswordCache() {
+	// 先递增版本再清空：在途的旧判定看到版本不一致就不会把结果写回。
+	s.credVersion.Add(1)
 	s.defaultPwdKnown.Store(defaultPwdUnknown)
 }
 
@@ -375,6 +392,11 @@ func (s *LoginState) recordFailedLogin(ip string) {
 		s.loginAttempts[ip] = attempt
 	}
 
+	s.recordFailureLocked(attempt, ip)
+}
+
+// recordFailureLocked 累加一次失败并视情况锁定；调用方必须持有 rateLimitMu。
+func (s *LoginState) recordFailureLocked(attempt *loginAttempt, ip string) {
 	attempt.count++
 	attempt.lastFail = time.Now()
 
@@ -383,6 +405,65 @@ func (s *LoginState) recordFailedLogin(ip string) {
 		log.Printf("login: IP %s locked out for %v after %d failed attempts",
 			ip, s.lockoutDuration, attempt.count)
 	}
+}
+
+// beginLoginAttempt 在 bcrypt 之前原子占位。checkRateLimit 只读不占位，
+// 并发请求会同时通过检查并各自执行一次昂贵的哈希（在线爆破 + CPU DoS）；
+// 这里把「已通过检查但尚未结算」的请求也计入上限。
+func (s *LoginState) beginLoginAttempt(ip string) bool {
+	if !s.rateLimitEnabled {
+		return true
+	}
+
+	s.rateLimitMu.Lock()
+	defer s.rateLimitMu.Unlock()
+
+	now := time.Now()
+	attempt, exists := s.loginAttempts[ip]
+	if exists && !attempt.lockedUntil.IsZero() && now.After(attempt.lockedUntil) {
+		delete(s.loginAttempts, ip)
+		attempt, exists = nil, false
+	}
+	if exists && !attempt.lockedUntil.IsZero() {
+		return false
+	}
+	if !exists {
+		if len(s.loginAttempts) >= s.maxAttemptEntries {
+			s.evictOldestAttemptLocked()
+			log.Printf("login: rate limit map full (%d entries), evicted oldest entry for new IP %s",
+				s.maxAttemptEntries, ip)
+		}
+		attempt = &loginAttempt{lastFail: now}
+		s.loginAttempts[ip] = attempt
+	}
+	if attempt.count+attempt.inflight >= s.maxAttempts {
+		return false
+	}
+	attempt.inflight++
+	return true
+}
+
+// finishLoginAttempt 结算 beginLoginAttempt 的占位：成功清空记录，失败累加一次。
+func (s *LoginState) finishLoginAttempt(ip string, success bool) {
+	if !s.rateLimitEnabled {
+		return
+	}
+
+	s.rateLimitMu.Lock()
+	defer s.rateLimitMu.Unlock()
+
+	attempt := s.loginAttempts[ip]
+	if attempt == nil {
+		return
+	}
+	if attempt.inflight > 0 {
+		attempt.inflight--
+	}
+	if success {
+		delete(s.loginAttempts, ip)
+		return
+	}
+	s.recordFailureLocked(attempt, ip)
 }
 
 func (s *LoginState) recordSuccessfulLogin(ip string) {
@@ -524,7 +605,9 @@ func LoginAuthMiddleware(prefix string, state *LoginState, next http.Handler) ht
 		}
 
 		nextURL := safeNextURL(r, r.URL.RequestURI())
-		loginURL := "/-/login?next=" + url.QueryEscape(nextURL)
+		// mux 的子路由只做前缀拼接、不改写 r.URL.Path，因此登录端点实际位于
+		// prefix 之下；写死 "/-/login" 会让 --prefix 部署 302 到无路由的地址。
+		loginURL := prefix + "/-/login?next=" + url.QueryEscape(nextURL)
 		http.Redirect(w, r, loginURL, http.StatusFound)
 	})
 }
@@ -543,9 +626,25 @@ func UserFromLoginSession(r *http.Request) *LoginUser {
 	return u
 }
 
-func handleLoginUI(w http.ResponseWriter, r *http.Request) {
+// siteRoot 返回部署根路径：未配置 prefix 时为 "/"，否则为 prefix+"/"。
+func siteRoot(prefix string) string {
+	if prefix == "" {
+		return "/"
+	}
+	return prefix + "/"
+}
+
+// withPrefix 把默认根跳转补上 prefix；其他路径（通常已带 prefix）原样返回。
+func withPrefix(prefix, path string) string {
+	if path == "/" {
+		return siteRoot(prefix)
+	}
+	return path
+}
+
+func handleLoginUI(prefix string, w http.ResponseWriter, r *http.Request) {
 	if UserFromLoginSession(r) != nil {
-		http.Redirect(w, r, "/", http.StatusFound)
+		http.Redirect(w, r, siteRoot(prefix), http.StatusFound)
 		return
 	}
 	data, err := FrontendFS.ReadFile("frontend/dist/index.html")
@@ -557,7 +656,14 @@ func handleLoginUI(w http.ResponseWriter, r *http.Request) {
 	w.Write(data)
 }
 
-func handleLoginSubmit(state *LoginState, w http.ResponseWriter, r *http.Request) {
+func handleLoginSubmit(state *LoginState, prefix string, w http.ResponseWriter, r *http.Request) {
+	// 只给登录读取请求体设置截止时间：匿名慢速 body 不应长期占用连接，
+	// 而文件上传等长耗时请求不能套用固定 ReadTimeout。处理完必须清空，
+	// 否则同一 keep-alive 连接上空闲超过 30 秒后的下一个请求会读超时。
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(30 * time.Second))
+	defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
+
 	// SECURITY: 先限流请求体再解析表单，未认证客户端不能借 multipart 解析把数据缓冲到磁盘。
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	// ParseMultipartForm 同时兼容 multipart 与 url-encoded 表单。
@@ -570,26 +676,26 @@ func handleLoginSubmit(state *LoginState, w http.ResponseWriter, r *http.Request
 	next := safeNextURL(r, r.FormValue("next"))
 
 	if username == "" || password == "" {
-		redirectToLoginWithError(w, r, next, "missing_credentials")
+		redirectToLoginWithError(prefix, w, r, next, "missing_credentials")
 		return
 	}
 
 	clientIP := util.GetClientIP(r)
-	if !state.checkRateLimit(clientIP) {
+	// 先占位再校验：只读的 checkRateLimit 会让并发请求同时进入 bcrypt。
+	if !state.beginLoginAttempt(clientIP) {
 		log.Printf("login: rate limit exceeded for IP %s", util.SanitizeLogInput(clientIP))
-		redirectToLoginWithError(w, r, next, "rate_limit_exceeded")
+		redirectToLoginWithError(prefix, w, r, next, "rate_limit_exceeded")
 		return
 	}
 
-	if !state.verify(username, password) {
-		state.recordFailedLogin(clientIP)
+	ok := state.verify(username, password)
+	state.finishLoginAttempt(clientIP, ok)
+	if !ok {
 		remaining := state.getRemainingAttempts(clientIP)
 		log.Printf("login: failed login attempt from %s (remaining attempts: %d)", util.SanitizeLogInput(clientIP), remaining)
-		redirectToLoginWithError(w, r, next, "invalid_credentials")
+		redirectToLoginWithError(prefix, w, r, next, "invalid_credentials")
 		return
 	}
-
-	state.recordSuccessfulLogin(clientIP)
 
 	// cookie 无法解码时 Store.Get 仍返回可用的空会话，故忽略错误直接写入新会话。
 	session, _ := Store.Get(r, DefaultSessionName)
@@ -602,18 +708,18 @@ func handleLoginSubmit(state *LoginState, w http.ResponseWriter, r *http.Request
 		http.Error(w, "Session error", http.StatusInternalServerError)
 		return
 	}
-	http.Redirect(w, r, next, http.StatusFound)
+	http.Redirect(w, r, withPrefix(prefix, next), http.StatusFound)
 }
 
-func redirectToLoginWithError(w http.ResponseWriter, r *http.Request, next, code string) {
+func redirectToLoginWithError(prefix string, w http.ResponseWriter, r *http.Request, next, code string) {
 	q := url.Values{}
 	q.Set("next", next)
 	q.Set("error", code)
-	http.Redirect(w, r, "/-/login?"+q.Encode(), http.StatusFound)
+	http.Redirect(w, r, prefix+"/-/login?"+q.Encode(), http.StatusFound)
 }
 
 // handleLoginLogout 清除会话中的 user 并重定向到 next（默认 /）；无会话时为空操作。
-func handleLoginLogout(w http.ResponseWriter, r *http.Request) {
+func handleLoginLogout(prefix string, w http.ResponseWriter, r *http.Request) {
 	session, err := Store.Get(r, DefaultSessionName)
 	if err == nil {
 		delete(session.Values, "user")
@@ -621,7 +727,7 @@ func handleLoginLogout(w http.ResponseWriter, r *http.Request) {
 		_ = session.Save(r, w)
 	}
 	next := safeNextURL(r, r.FormValue("next"))
-	http.Redirect(w, r, next, http.StatusFound)
+	http.Redirect(w, r, withPrefix(prefix, next), http.StatusFound)
 }
 
 // handleAuthStatus 返回登录是否启用以及当前请求是否已认证。
@@ -673,13 +779,17 @@ func HandleChangePassword(state *LoginState, w http.ResponseWriter, r *http.Requ
 }
 
 // RegisterLoginRoutes 在去掉前缀后的子路由上注册 --login 相关端点；/-/login 必须先于受保护的 / 兜底路由注册。
-func RegisterLoginRoutes(router *mux.Router, state *LoginState, loginEnabled bool) {
-	router.HandleFunc("/-/login", handleLoginUI).Methods("GET")
+func RegisterLoginRoutes(router *mux.Router, state *LoginState, loginEnabled bool, prefix string) {
 	router.HandleFunc("/-/login", func(w http.ResponseWriter, r *http.Request) {
-		handleLoginSubmit(state, w, r)
+		handleLoginUI(prefix, w, r)
+	}).Methods("GET")
+	router.HandleFunc("/-/login", func(w http.ResponseWriter, r *http.Request) {
+		handleLoginSubmit(state, prefix, w, r)
 	}).Methods("POST")
 
-	router.HandleFunc("/-/logout", handleLoginLogout).Methods("GET")
+	router.HandleFunc("/-/logout", func(w http.ResponseWriter, r *http.Request) {
+		handleLoginLogout(prefix, w, r)
+	}).Methods("GET")
 	router.HandleFunc("/-/api/auth/status", handleAuthStatus(loginEnabled, state).ServeHTTP).Methods("GET")
 	router.HandleFunc("/-/api/auth/password", func(w http.ResponseWriter, r *http.Request) {
 		HandleChangePassword(state, w, r)

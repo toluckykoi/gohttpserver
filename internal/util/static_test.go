@@ -117,6 +117,46 @@ func TestStaticAssetsSkipsGzipForRangeAndHead(t *testing.T) {
 	}
 }
 
+// q=0 才是拒绝；q=0.5 必须接受，"xgzip" 这种前缀相同的编码不能误判为 gzip。
+func TestStaticAssetsGzipQualityEncoding(t *testing.T) {
+	h := staticAssetServer()
+	cases := map[string]bool{
+		"gzip":           true,
+		"GZIP;q=0.5":     true,
+		"br, gzip;q=0.8": true,
+		"gzip;q=0":       false,
+		"gzip;q=0.0":     false,
+		"xgzip":          false,
+		"br":             false,
+	}
+	for enc, wantGzip := range cases {
+		req := httptest.NewRequest("GET", "/-/frontend/assets/app-abc123.js", nil)
+		req.Header.Set("Accept-Encoding", enc)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		gotGzip := rec.Header().Get("Content-Encoding") == "gzip"
+		if gotGzip != wantGzip {
+			t.Errorf("Accept-Encoding %q: gzip=%v, want %v", enc, gotGzip, wantGzip)
+		}
+	}
+}
+
+// handler 完全没写响应时不得留下没有 Content-Encoding 的 gzip 字节。
+func TestStaticAssetsNoGzipBytesForEmptyResponse(t *testing.T) {
+	h := StaticAssets(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	req := httptest.NewRequest("GET", "/-/frontend/app.js", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Body.Len() != 0 {
+		t.Errorf("empty response got %d bytes of body: %q", rec.Body.Len(), rec.Body.String())
+	}
+	if ce := rec.Header().Get("Content-Encoding"); ce != "" {
+		t.Errorf("empty response has Content-Encoding %q", ce)
+	}
+}
+
 func TestAccessTypeOf(t *testing.T) {
 	cases := map[string]string{
 		"127.0.0.1":      "LOCAL",

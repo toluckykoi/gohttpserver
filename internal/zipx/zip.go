@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -176,7 +177,7 @@ func CompressToZipFiltered(w http.ResponseWriter, rootDir string, filter func(pa
 		flush()
 	}()
 
-	filepath.Walk(rootDir, func(path string, info os.FileInfo, err error) error {
+	walkErr := filepath.Walk(rootDir, func(path string, info os.FileInfo, err error) error {
 		// 跳过无法 lstat 的条目，避免解引用 nil info。
 		if err != nil || info == nil {
 			return nil
@@ -198,6 +199,11 @@ func CompressToZipFiltered(w http.ResponseWriter, rootDir string, filter func(pa
 		}
 		return nil
 	})
+	// 响应头已写出，无法再改状态码；至少留下日志，避免打包中途失败被静默吞掉
+	// （客户端会拿到结构合法但缺文件的 zip，误以为备份完整）。
+	if walkErr != nil {
+		util.Logger().Warn("zip: packaging aborted", util.ErrorAttr(walkErr), slog.String("root", rootDir))
+	}
 }
 
 func ExtractFromZip(zipFile, path string, w io.Writer) (err error) {
@@ -287,6 +293,13 @@ var MaxUnzipTotalBytes int64 = 20 << 30
 // UnzipFile 将 filename 解压到 dest，支持逐条目进度回调与 ctx 取消；压缩比超限按
 // zip 炸弹拒收，累计实际写出量超 MaxUnzipTotalBytes 时中止（不信任声明尺寸）。
 func UnzipFile(ctx context.Context, filename, dest string, onProgress func(idx, total int, name string)) error {
+	return UnzipFileWithFilter(ctx, filename, dest, nil, onProgress)
+}
+
+// UnzipFileWithFilter 与 UnzipFile 相同，但 allow 非 nil 时对每个条目在落盘前
+// 进行一次授权判定（fpath 为最终绝对路径）；Server 用它按目标目录的 .ghs.yml
+// 逐条鉴权，避免“根目录可上传”被用来向 upload:false 的子目录解压。
+func UnzipFileWithFilter(ctx context.Context, filename, dest string, allow func(fpath string, isDir bool) bool, onProgress func(idx, total int, name string)) error {
 	zr, err := zip.OpenReader(filename)
 	if err != nil {
 		return err
@@ -311,7 +324,7 @@ func UnzipFile(ctx context.Context, filename, dest string, onProgress func(idx, 
 			return err
 		}
 
-		if err := extractZipEntry(f, dest, i+1, total, &remaining, onProgress); err != nil {
+		if err := extractZipEntry(ctx, f, dest, i+1, total, &remaining, allow, onProgress); err != nil {
 			return err
 		}
 	}
@@ -352,28 +365,29 @@ func accessConfAliases(base string) bool {
 
 // extractZipEntry 写出单个 zip 条目，独立成函数使 defer rc.Close() 逐条执行；
 // remaining 为累计写出量余量，条目名指向服务器私有文件（含等价名）时跳过。
-func extractZipEntry(f *zip.File, dest string, idx, total int, remaining *int64, onProgress func(idx, total int, name string)) error {
+func extractZipEntry(ctx context.Context, f *zip.File, dest string, idx, total int, remaining *int64, allow func(fpath string, isDir bool) bool, onProgress func(idx, total int, name string)) error {
 	rc, err := f.Open()
 	if err != nil {
 		return err
 	}
 	defer rc.Close()
 
-	filename := sanitizedName(f.Name)
-	// 服务器私有文件的等价名不得落盘：覆盖 DB 后重启凭据即回退 admin/admin。
-	if accessConfAliases(filepath.Base(filename)) || isServerStateAlias(filepath.Base(filename)) {
+	// GBK 转换只能作用于条目名：若把 dest 一起交给 GB18030 解码器，dest 中合法的
+	// UTF-8 中文（GB18030 几乎不报错）会被静默解成乱码，导致解压到错误目录或误触 Zip Slip。
+	rawName := f.Name
+	if f.Flags&(1<<11) == 0 { // GBK
+		tr := simplifiedchinese.GB18030.NewDecoder()
+		if decoded, err := tr.String(rawName); err == nil {
+			rawName = decoded
+		}
+	}
+	filename := sanitizedName(rawName)
+	// 服务器私有文件的等价名不得作为任意路径段落盘：只查 Base 时条目
+	// ".ghs.yml/x" 会先建出名为 .ghs.yml 的目录，令该路径的配置读取永远 EISDIR。
+	if hasProtectedSegment(filename) {
 		return nil
 	}
 	fpath := filepath.Join(dest, filename)
-
-	// 先做 GBK->UTF-8 转码再校验 Zip Slip，确保校验的是最终 fpath。
-	if f.Flags&(1<<11) == 0 { // GBK
-		tr := simplifiedchinese.GB18030.NewDecoder()
-		fpathUtf8, err := tr.String(fpath)
-		if err == nil {
-			fpath = fpathUtf8
-		}
-	}
 
 	// Zip Slip 防御：filepath.Clean 消不掉开头的 ".."，故按带分隔符的前缀比对（CVE-2018-1002200）。
 	cleanDest := filepath.Clean(dest)
@@ -384,21 +398,47 @@ func extractZipEntry(f *zip.File, dest string, idx, total int, remaining *int64,
 		return fmt.Errorf("zip entry escapes destination: %q", f.Name)
 	}
 
+	if allow != nil && !allow(cleanFpath, f.FileInfo().IsDir()) {
+		return nil
+	}
+
 	if onProgress != nil {
 		onProgress(idx, total, filename)
 	}
 
+	// 解压路径是唯一会沿已存在目录写入的通道：若目录链中有符号链接
+	//（如 www -> /var/www），MkdirAll/OpenFile 会跟随到 chroot 外。创建前后各查一次。
+	if hasSymlinkComponent(dest, fpath) {
+		return fmt.Errorf("zip entry crosses a symbolic link: %q", f.Name)
+	}
+
 	if f.FileInfo().IsDir() {
-		os.MkdirAll(fpath, os.ModePerm)
+		if err := os.MkdirAll(fpath, os.ModePerm); err != nil {
+			return err
+		}
+		if hasSymlinkComponent(dest, fpath) {
+			return fmt.Errorf("zip entry crosses a symbolic link: %q", f.Name)
+		}
 		return nil
 	}
 
-	os.MkdirAll(filepath.Dir(fpath), os.ModePerm)
-	outFile, err := os.OpenFile(fpath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, f.Mode())
+	if err := os.MkdirAll(filepath.Dir(fpath), os.ModePerm); err != nil {
+		return err
+	}
+	if hasSymlinkComponent(dest, fpath) {
+		return fmt.Errorf("zip entry crosses a symbolic link: %q", f.Name)
+	}
+	// 只取 rwx 位并去掉 setuid/setgid/sticky：归档外部属性不可信，
+	// root 运行时把 04755 原样落盘会留下本地提权入口。
+	perm := f.Mode().Perm() & 0o755
+	if perm == 0 {
+		perm = 0o644
+	}
+	outFile, err := os.OpenFile(fpath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
 	if err != nil {
 		return err
 	}
-	_, err = limitedCopy(outFile, rc, remaining)
+	_, err = limitedCopyContext(ctx, outFile, rc, remaining)
 	outFile.Close()
 	if errors.Is(err, errQuotaExceeded) {
 		return fmt.Errorf("unzip aborted: cumulative output exceeds limit (%d bytes)", MaxUnzipTotalBytes)
@@ -406,17 +446,64 @@ func extractZipEntry(f *zip.File, dest string, idx, total int, remaining *int64,
 	return err
 }
 
+// hasProtectedSegment 检查条目路径的每一段（含末段）是否为 .ghs.yml 或服务器
+// 状态文件的等价名；目录形式的保留名同样必须拒绝，否则会造出无法读取的配置路径。
+func hasProtectedSegment(name string) bool {
+	for _, seg := range strings.Split(filepath.ToSlash(name), "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		if accessConfAliases(seg) || isServerStateAlias(seg) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasSymlinkComponent 检查 path 相对 dest 的每一级已存在组件是否为符号链接。
+// 遇到不存在的组件即停止（后续由 MkdirAll 创建）；返回 true 表示不可安全写入。
+func hasSymlinkComponent(dest, path string) bool {
+	rel, err := filepath.Rel(filepath.Clean(dest), filepath.Clean(path))
+	if err != nil || rel == "." {
+		return false
+	}
+	cur := filepath.Clean(dest)
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		info, statErr := os.Lstat(cur)
+		if statErr != nil {
+			return false // 尚未创建，后续组件不可能已是链接
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // errQuotaExceeded 在累计写出量超出剩余配额时由 limitedCopy 返回。
 var errQuotaExceeded = errors.New("unzip output exceeds cumulative limit")
 
 // limitedCopy 把 src 拷到 dst，最多写出 *remaining 字节并从中扣减实际写出量。
 func limitedCopy(dst io.Writer, src io.Reader, remaining *int64) (int64, error) {
+	return limitedCopyContext(context.Background(), dst, src, remaining)
+}
+
+// limitedCopyContext 与 limitedCopy 相同，但每个分块前检查 ctx：客户端断开后
+// 单条目最多 20GiB 的写入必须能及时停止。
+func limitedCopyContext(ctx context.Context, dst io.Writer, src io.Reader, remaining *int64) (int64, error) {
 	if remaining == nil {
 		return io.Copy(dst, src)
 	}
 	var total int64
 	buf := make([]byte, 32*1024)
 	for {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
 		if *remaining <= 0 {
 			return total, errQuotaExceeded
 		}

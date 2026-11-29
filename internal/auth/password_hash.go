@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/bcrypt"
 )
@@ -178,7 +179,8 @@ const maxPasswordBytes = 72
 
 // ValidatePassword 校验密码强度策略。
 func ValidatePassword(password string) error {
-	if len(password) < minPasswordLength {
+	// 最小长度按字符数：按字节计会让「密码密码」(4 字符/12 字节) 通过 8 位策略。
+	if utf8.RuneCountInString(password) < minPasswordLength {
 		return ErrInvalidPassword
 	}
 	if len(password) > maxPasswordBytes {

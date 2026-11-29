@@ -299,8 +299,15 @@ const pendingPath = computed(() => {
   const params = new URLSearchParams(window.location.search)
   const next = params.get('next')
   // 与服务端 safeNextURL 同规则：仅允许站内相对路径。
-  // 拒绝 "//"（协议相对 URL）与 "\"（浏览器会归一化为 "/"，"//evil.com"）。
-  if (next && next.startsWith('/') && !next.startsWith('//') && !next.includes('\\')) {
+  // 拒绝 "//"（协议相对 URL）、"\"（浏览器会归一化为 "/"）与控制字符
+  // （WHATWG 会删除 TAB/CR/LF，"/\t/evil.com" 会变成 "//evil.com"）。
+  if (
+    next &&
+    next.startsWith('/') &&
+    !next.startsWith('//') &&
+    !next.includes('\\') &&
+    !/[\u0000-\u001F\u007F]/.test(next)
+  ) {
     return next
   }
   return currentListingPath() || '/'

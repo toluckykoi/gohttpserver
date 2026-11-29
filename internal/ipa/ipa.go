@@ -70,8 +70,10 @@ func ParseIPA(path string) (plinfo *PlistBundle, err error) {
 	}
 	defer plreader.Close()
 	declared := plfile.FileInfo().Size()
-	if declared > maxPlistSize {
-		err = fmt.Errorf("plist entry too large: %d bytes (max %d)", declared, maxPlistSize)
+	// zip64 的 UncompressedSize64 ≥ 2^63 会从 uint64 溢出为负的 int64，
+	// 直接 make([]byte, declared) 会 panic（net/http 只打日志并断开连接）。
+	if declared < 0 || declared > maxPlistSize {
+		err = fmt.Errorf("invalid plist entry size: %d (max %d)", declared, maxPlistSize)
 		return
 	}
 	buf := make([]byte, declared)

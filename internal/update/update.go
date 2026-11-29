@@ -346,8 +346,13 @@ func (s *Service) Check() {
 		}
 		return
 	}
-	// 有更新：仅当"检查到的是已下载的同一版本"时保留 ready/applied 状态。
-	if (s.state == StateReady || s.state == StateApplied) && s.releaseVersion == resp.Release.Version {
+	// 有更新：仅当"检查到的是已下载的同一构件"时保留 ready/applied 状态。
+	// 同版本重发的热修复包 SHA/size 可能不同，只比版本会保留旧 StateReady，
+	// 但下面立刻覆盖 SHA/URL，导致安装时校验失败且 StartDownload 拒绝重下。
+	newSHA := strings.ToLower(resp.Artifact.SHA256)
+	sameArtifact := s.releaseVersion == resp.Release.Version &&
+		s.artifactSHA == newSHA && s.artifactSize == resp.Artifact.Size
+	if (s.state == StateReady || s.state == StateApplied || s.state == StateDownloading) && sameArtifact {
 		// keep
 	} else {
 		s.state = StateAvailable

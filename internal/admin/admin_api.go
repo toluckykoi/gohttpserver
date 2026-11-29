@@ -27,6 +27,8 @@ type API struct {
 	Root string
 	// LocalAddr 是程序监听地址（IP:port）。
 	LocalAddr string
+	// Prefix 是 --prefix 配置的 URL 前缀（空表示部署在根路径），供返回给前端的绝对路径拼接。
+	Prefix string
 	// FRP 是 FRP 客户端管理器；可为 nil。
 	FRP     *frp.FRPClient
 	Version string
@@ -140,7 +142,7 @@ func (api *API) handleWebdavStatus(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"enabled":    api.Webdav.IsEnabled(),
 		"accounts":   public,
-		"webdav_url": "/dav/",
+		"webdav_url": api.Prefix + "/dav/",
 	})
 }
 
@@ -402,7 +404,14 @@ func (api *API) handleFRPUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	// 请求未携带 authToken 时沿用库中旧值（状态接口从不返回其内容）。
 	authToken := req.AuthToken
 	if authToken == "" {
-		if existing, _, err := api.FRP.LoadFromDB(); err == nil && existing != nil {
+		existing, _, err := api.FRP.LoadFromDB()
+		if err != nil {
+			// 读不出旧 token 时绝不能继续：SaveToDB 会用空 token 覆盖库中密文，
+			// 密钥恢复后原 token 也已永久丢失。
+			http.Error(w, "Failed to load existing FRP config, refusing to overwrite auth token", http.StatusInternalServerError)
+			return
+		}
+		if existing != nil {
 			authToken = existing.AuthToken
 		}
 	}

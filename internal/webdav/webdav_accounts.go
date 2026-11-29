@@ -57,7 +57,10 @@ const credCacheTTL = 5 * time.Minute
 
 type webdavCredEntry struct {
 	accountID string
-	expiresAt time.Time
+	// passwordSHA 是写入缓存时的密码哈希：管理员重置密码后，即使并发的旧校验
+	// 请求把缓存写回，缓存命中时也会因哈希不一致而失效（否则旧密码还能用 5 分钟）。
+	passwordSHA string
+	expiresAt   time.Time
 }
 
 // credCacheKey 派生缓存键：对 (username, password) 整体做 SHA-256，避免明文密码驻留内存。
@@ -68,34 +71,45 @@ func credCacheKey(username, password string) string {
 
 // lookupCredCache 返回缓存命中的账号 ID，过期条目顺带剔除；调用方持有 s.mu（读锁即可）。
 // 账号快照由调用方按 ID 从当前列表读取，属性始终是最新值。
-func (s *WebdavAccountState) lookupCredCache(username, password string) (string, bool) {
+func (s *WebdavAccountState) lookupCredCache(username, password string) (string, string, bool) {
 	s.credMu.Lock()
 	defer s.credMu.Unlock()
 	if s.credCache == nil {
-		return "", false
+		return "", "", false
 	}
 	key := credCacheKey(username, password)
 	entry, ok := s.credCache[key]
 	if !ok {
-		return "", false
+		return "", "", false
 	}
 	if time.Now().After(entry.expiresAt) {
 		delete(s.credCache, key)
-		return "", false
+		return "", "", false
 	}
-	return entry.accountID, true
+	return entry.accountID, entry.passwordSHA, true
+}
+
+// dropCredCache 删除单条缓存（命中但账号哈希已变时使用）。
+func (s *WebdavAccountState) dropCredCache(username, password string) {
+	s.credMu.Lock()
+	if s.credCache != nil {
+		delete(s.credCache, credCacheKey(username, password))
+	}
+	s.credMu.Unlock()
 }
 
 // storeCredCache 记录一次验证成功的凭据；只在成功后写入，错误密码无法污染缓存。
-func (s *WebdavAccountState) storeCredCache(username, password, accountID string) {
+// passwordSHA 必须与 accountID 当前哈希一致，供命中时复核。
+func (s *WebdavAccountState) storeCredCache(username, password, accountID, passwordSHA string) {
 	s.credMu.Lock()
 	defer s.credMu.Unlock()
 	if s.credCache == nil {
 		s.credCache = make(map[string]webdavCredEntry)
 	}
 	s.credCache[credCacheKey(username, password)] = webdavCredEntry{
-		accountID: accountID,
-		expiresAt: time.Now().Add(credCacheTTL),
+		accountID:   accountID,
+		passwordSHA: passwordSHA,
+		expiresAt:   time.Now().Add(credCacheTTL),
 	}
 }
 
@@ -357,34 +371,42 @@ func (s *WebdavAccountState) UpdateAccount(id string, req UpdateAccountRequest) 
 	if idx < 0 {
 		return errors.New("account not found")
 	}
-	acc := &s.data.Accounts[idx]
+	// 先在副本上完成全部校验与修改：任一步失败都不污染内存态；
+	// 持久化失败时再整体回滚，避免 API 报错但内存已生效。
+	old := s.data.Accounts[idx]
+	updated := old
 	if req.Remark != nil {
 		if *req.Remark == "" {
 			return errors.New("remark must not be empty")
 		}
-		acc.Remark = *req.Remark
+		updated.Remark = *req.Remark
 	}
 	if req.RootPath != nil {
 		root, err := normaliseWebdavRoot(*req.RootPath)
 		if err != nil {
 			return err
 		}
-		acc.RootPath = root
+		updated.RootPath = root
 	}
 	if req.ReadOnly != nil {
-		acc.ReadOnly = *req.ReadOnly
+		updated.ReadOnly = *req.ReadOnly
 	}
 	if req.ProtectSystemFiles != nil {
-		acc.ProtectSystemFiles = *req.ProtectSystemFiles
+		updated.ProtectSystemFiles = *req.ProtectSystemFiles
 	}
 	if req.QuotaBytes != nil {
 		if *req.QuotaBytes < 0 {
 			return errors.New("quota_bytes must not be negative")
 		}
-		acc.QuotaBytes = *req.QuotaBytes
+		updated.QuotaBytes = *req.QuotaBytes
 	}
-	acc.UpdatedAtUnix = time.Now().Unix()
-	return s.saveLocked()
+	updated.UpdatedAtUnix = time.Now().Unix()
+	s.data.Accounts[idx] = updated
+	if err := s.saveLocked(); err != nil {
+		s.data.Accounts[idx] = old
+		return err
+	}
+	return nil
 }
 
 // ResetPassword 为账号生成新随机密码并返回明文。
@@ -409,9 +431,11 @@ func (s *WebdavAccountState) ResetPassword(id string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	old := s.data.Accounts[idx]
 	s.data.Accounts[idx].PasswordSHA = hash
 	s.data.Accounts[idx].UpdatedAtUnix = time.Now().Unix()
 	if err := s.saveLocked(); err != nil {
+		s.data.Accounts[idx] = old
 		return "", err
 	}
 	return pw, nil
@@ -431,8 +455,16 @@ func (s *WebdavAccountState) DeleteAccount(id string) error {
 	if idx < 0 {
 		return nil
 	}
+	removed := s.data.Accounts[idx]
 	s.data.Accounts = append(s.data.Accounts[:idx], s.data.Accounts[idx+1:]...)
-	return s.saveLocked()
+	if err := s.saveLocked(); err != nil {
+		// 持久化失败则把账号插回原位置，避免“接口报错但账号已消失”。
+		s.data.Accounts = append(s.data.Accounts, WebdavAccount{})
+		copy(s.data.Accounts[idx+1:], s.data.Accounts[idx:])
+		s.data.Accounts[idx] = removed
+		return err
+	}
+	return nil
 }
 
 // SyncUsernamesTo 把绑定 oldName 的账号改名到 newName，在登录用户改名后调用，避免 WebDAV 客户端失效。
@@ -478,7 +510,7 @@ func (s *WebdavAccountState) SyncUsernamesTo(oldName, newName string) (int, erro
 // 命中后按 ID 重取当前账号，属性不受锁外验证期间变更的影响。
 func (s *WebdavAccountState) VerifyWebdav(username, password string) (WebdavAccount, bool) {
 	s.mu.RLock()
-	cachedID, hasCached := s.lookupCredCache(username, password)
+	cachedID, cachedHash, hasCached := s.lookupCredCache(username, password)
 	var candidates []WebdavAccount
 	for _, acc := range s.data.Accounts {
 		if acc.Username == username {
@@ -489,13 +521,15 @@ func (s *WebdavAccountState) VerifyWebdav(username, password string) (WebdavAcco
 	s.mu.RUnlock()
 
 	if hasCached {
-		if acc, ok := s.accountByID(cachedID); ok {
+		if acc, ok := s.accountByID(cachedID); ok && acc.PasswordSHA == cachedHash {
 			return acc, true
 		}
-		// 缓存指向的账号已不存在：落到慢路径（理论上不可达，变更即失效）。
+		// 账号已删除或密码已重置：缓存条目作废，走 bcrypt 慢路径。
+		s.dropCredCache(username, password)
 	}
 
 	var matchedID string
+	var matchedSHA string
 	found := false
 	for i := range candidates {
 		acc := candidates[i]
@@ -505,6 +539,7 @@ func (s *WebdavAccountState) VerifyWebdav(username, password string) (WebdavAcco
 			go s.upgradeWebdavPasswordHash(acc.ID, newHash)
 		}) {
 			matchedID = acc.ID
+			matchedSHA = acc.PasswordSHA
 			found = true
 			break
 		}
@@ -518,10 +553,11 @@ func (s *WebdavAccountState) VerifyWebdav(username, password string) (WebdavAcco
 
 	// 命中后重取当前账号：锁外验证期间账号可能已被管理员修改或删除。
 	acc, ok := s.accountByID(matchedID)
-	if !ok {
+	if !ok || acc.PasswordSHA != matchedSHA {
+		// 验证期间密码被重置或账号被删除：旧密码不能再换取会话。
 		return WebdavAccount{}, false
 	}
-	s.storeCredCache(username, password, matchedID)
+	s.storeCredCache(username, password, matchedID, acc.PasswordSHA)
 	return acc, true
 }
 

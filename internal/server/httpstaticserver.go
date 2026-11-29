@@ -32,6 +32,7 @@ import (
 	"github.com/go-yaml/yaml"
 	"github.com/gorilla/mux"
 	"github.com/shogo82148/androidbinary/apk"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/codeskyblue/gohttpserver/internal/auth"
 	"github.com/codeskyblue/gohttpserver/internal/ipa"
@@ -296,6 +297,8 @@ func NewHTTPStaticServer(root string, noIndex bool) *HTTPStaticServer {
 		},
 		NoIndex: noIndex,
 	}
+	// .ghs.yml 在目录链的每一层都要探测；不存在是常态，短负缓存可显著减少高频请求的 stat。
+	s.accessConfCache.SetNegativeTTL(time.Second)
 
 	if !noIndex {
 		go func() {
@@ -445,6 +448,12 @@ func (s *HTTPStaticServer) hIndex(w http.ResponseWriter, r *http.Request) {
 	}
 
 	log.Println("GET", util.SanitizeLogInput(path), util.SanitizeLogInput(realPath))
+	// SECURITY: accessTables 隐藏的目录也不能直接渲染 SPA（下载/列表/info/打包
+	// 各通道已分别检查）。根目录没有父配置，始终放行。
+	if !s.isRootPath(realPath) && !s.canAccessPath(r, realPath, filepath.Base(realPath)) {
+		http.Error(w, "Not found", http.StatusNotFound)
+		return
+	}
 	if r.FormValue("raw") == "false" || util.IsDir(realPath) {
 		if r.Method == "HEAD" {
 			return
@@ -637,6 +646,18 @@ func (s *HTTPStaticServer) canAccessPath(r *http.Request, realPath, baseName str
 	return ac.canAccess(baseName)
 }
 
+// canWritePath 按目标条目所在目录的 .ghs.yml 判断请求者能否上传/覆盖该条目。
+// 文件夹上传的 `path` 与解压条目会写入请求目录之外的子目录，必须在写入前
+// 按目标目录重新鉴权，否则可绕过子目录的 upload:false。
+func (s *HTTPStaticServer) canWritePath(r *http.Request, realPath string) bool {
+	dir := filepath.Dir(realPath)
+	if !s.insideRoot(dir) {
+		return false
+	}
+	ac := s.readAccessConf(dir)
+	return ac.canUpload(r) && ac.canAccess(filepath.Base(realPath))
+}
+
 // downloadDisposition 构造 RFC 6266 的 Content-Disposition：ASCII 回退名加 RFC 5987 的
 // filename* 形式，使非 ASCII 文件名在响应头编码后仍能保留。
 func downloadDisposition(name string) string {
@@ -676,6 +697,12 @@ func (s *HTTPStaticServer) hDelete(w http.ResponseWriter, req *http.Request) {
 	}
 	// SECURITY: 访问控制文件同样不可删除——删除会把整个目录的访问配置重置回全局默认。
 	if isAccessConfName(filepath.Base(realPath)) {
+		http.Error(w, "Not found", http.StatusNotFound)
+		return
+	}
+	// SECURITY: accessTables 隐藏的条目不能被删除权限绕过——否则能删除自己看不见的文件。
+	// 目录按其父目录的配置判定（与列表/下载/info 通道一致）。
+	if !s.isRootPath(realPath) && !s.canAccessPath(req, realPath, filepath.Base(realPath)) {
 		http.Error(w, "Not found", http.StatusNotFound)
 		return
 	}
@@ -792,6 +819,12 @@ func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Reque
 			http.Error(w, "Invalid path", http.StatusBadRequest)
 			return
 		}
+		// 目标目录必须独立具备上传权限：否则 dirpath 的 upload:true 会被用来
+		// 覆盖子目录 upload:false / accessTables 保护的条目。
+		if !s.canWritePath(req, dstPath) {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
 		if parent := filepath.Dir(dstPath); parent != dirpath {
 			if err := os.MkdirAll(parent, os.ModePerm); err != nil {
 				log.Printf("mkdir parent %q: %v", util.SanitizeLogInput(parent), err)
@@ -808,6 +841,11 @@ func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Reque
 		// 纵深防御：复核最终路径未离开 Root，兜底 filename 取 ".." 等名义值的意外。
 		if !s.insideRoot(dstPath) {
 			http.Error(w, "Invalid path", http.StatusForbidden)
+			return
+		}
+		// 与 path 分支一致：accessTables 隐藏的条目不能被覆盖写入。
+		if !s.canWritePath(req, dstPath) {
+			http.Error(w, "Forbidden", http.StatusForbidden)
 			return
 		}
 	}
@@ -845,7 +883,22 @@ func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Reque
 			}
 		}
 
-		err = zipx.UnzipFile(req.Context(), dstPath, dirpath, func(idx, total int, name string) {
+		// 每个条目按最终落盘目录重新鉴权；同目录只读一次配置。否则
+		// “根目录可上传”会被用来把 upload:false 子目录的受保护文件解压覆盖。
+		dirConf := make(map[string]AccessConf)
+		allowEntry := func(fpath string, isDir bool) bool {
+			dir := filepath.Dir(fpath)
+			if !s.insideRoot(dir) {
+				return false
+			}
+			ac, ok := dirConf[dir]
+			if !ok {
+				ac = s.readAccessConf(dir)
+				dirConf[dir] = ac
+			}
+			return ac.canUpload(req) && ac.canAccess(filepath.Base(fpath))
+		}
+		err = zipx.UnzipFileWithFilter(req.Context(), dstPath, dirpath, allowEntry, func(idx, total int, name string) {
 			encoded, _ := json.Marshal(name)
 			writeLine(fmt.Sprintf(`{"phase":"unzip","current":%d,"total":%d,"file":%s}`, idx, total, string(encoded)))
 		})
@@ -858,7 +911,14 @@ func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Reque
 		if err != nil {
 			message = err.Error()
 		}
-		writeLine(fmt.Sprintf(`{"phase":"done","success":%v,"description":%q}`, err == nil, message))
+		// 用 json.Marshal 而非 %q 拼字符串：Go 的 %q 会把控制字符转义成 \xNN，不是合法 JSON，
+		// 文件名中含控制字符时前端会解析失败。
+		done, _ := json.Marshal(map[string]any{
+			"phase":       "done",
+			"success":     err == nil,
+			"description": message,
+		})
+		writeLine(string(done))
 		return
 	}
 
@@ -875,6 +935,12 @@ const maxEditSize int64 = 5 * 1024 * 1024
 // limit > 0 时限制可接受大小（0 表示不限），超限返回 errTooLarge 且不改动 dst。
 func (s *HTTPStaticServer) writeFileAtomic(dst string, src io.Reader, limit int64) (int64, error) {
 	dir := filepath.Dir(dst)
+	// os.CreateTemp 固定以 0600 创建临时文件，改名后目标权限也就成了 0600：覆盖已有文件会丢掉
+	// 原权限位（例如 0755 的脚本失去可执行位）。已存在的目标沿用其权限，新文件用 0644。
+	perm := os.FileMode(0o644)
+	if fi, statErr := os.Stat(dst); statErr == nil {
+		perm = fi.Mode().Perm()
+	}
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(dst)+".upload-*")
 	if err != nil {
 		return 0, err
@@ -888,6 +954,9 @@ func (s *HTTPStaticServer) writeFileAtomic(dst string, src io.Reader, limit int6
 			os.Remove(tmpName)
 		}
 	}()
+	if err := tmp.Chmod(perm); err != nil {
+		return 0, err
+	}
 
 	buf := s.bufPool.Get().([]byte)
 	defer s.bufPool.Put(buf)
@@ -970,6 +1039,12 @@ func (s *HTTPStaticServer) hEdit(w http.ResponseWriter, req *http.Request) {
 		allowed = ac.canEditSession(req)
 	}
 	if !allowed {
+		http.Error(w, "Edit forbidden", http.StatusForbidden)
+		return
+	}
+	// accessTables 隐藏的文件不允许被覆盖写入（与上传/fetch 通道一致）：
+	// 写权限来自目录配置，不能顺带覆盖该目录里被访问规则保护的文件。
+	if !ac.canAccess(filepath.Base(dstPath)) {
 		http.Error(w, "Edit forbidden", http.StatusForbidden)
 		return
 	}
@@ -1101,6 +1176,26 @@ func (s *HTTPStaticServer) hFetch(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	// 只有 url/to 两个短字段：先限制请求体，避免 FormValue 无上限解析并把大文件缓冲到
+	// 内存或 os.TempDir()（fetch 需要上传权限，但已认证用户不应能借此打满磁盘）。
+	req.Body = http.MaxBytesReader(w, req.Body, 64<<10)
+	var parseErr error
+	if strings.HasPrefix(strings.ToLower(req.Header.Get("Content-Type")), "multipart/form-data") {
+		parseErr = req.ParseMultipartForm(64 << 10)
+	} else {
+		// ParseMultipartForm 对非 multipart 请求会丢弃 ParseForm 的错误，必须显式走 ParseForm。
+		parseErr = req.ParseForm()
+	}
+	if parseErr != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(parseErr, &maxErr) {
+			http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+		} else {
+			http.Error(w, "Invalid form", http.StatusBadRequest)
+		}
+		return
+	}
+
 	srcURL := req.FormValue("url")
 	if srcURL == "" {
 		http.Error(w, "Missing 'url' form field", http.StatusBadRequest)
@@ -1130,6 +1225,11 @@ func (s *HTTPStaticServer) hFetch(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	dstPath := filepath.Join(dirpath, filepath.FromSlash(dstName))
+	// accessTables 隐藏的文件不允许被 fetch 覆盖写入（与上传通道一致）。
+	if !ac.canAccess(dstName) {
+		http.Error(w, "Fetch forbidden", http.StatusForbidden)
+		return
+	}
 
 	if _, err := os.Stat(dirpath); os.IsNotExist(err) {
 		if err := os.MkdirAll(dirpath, os.ModePerm); err != nil {
@@ -1220,23 +1320,29 @@ var (
 	fileHashCursor  int
 )
 
-// computeFileHashCached 包装 computeFileHash，命中 (路径, size, mtime) 缓存时零 I/O。
-func computeFileHashCached(path string, fi os.FileInfo) (md5sum, sha256sum string) {
-	key := filepath.Clean(path)
+// fileHashFlight 合并同一文件（同一 size/mtime）的并发哈希计算：缓存尚未填充时，
+// 大量并发 /-/info 请求否则会各自读一遍文件，把一次 64MiB 哈希放大成 N 倍 CPU/磁盘。
+var fileHashFlight singleflight.Group
 
+type fileHashResult struct {
+	md5sum string
+	sha256 string
+}
+
+// lookupFileHash 返回命中 (路径, size, mtime) 的缓存哈希。
+func lookupFileHash(key string, fi os.FileInfo) (md5sum, sha256sum string, ok bool) {
 	fileHashCacheMu.Lock()
-	if e, ok := fileHashCache[key]; ok && e.size == fi.Size() && e.modTime.Equal(fi.ModTime()) {
-		fileHashCacheMu.Unlock()
-		return e.md5sum, e.sha256
+	defer fileHashCacheMu.Unlock()
+	e, exists := fileHashCache[key]
+	if !exists || e.size != fi.Size() || !e.modTime.Equal(fi.ModTime()) {
+		return "", "", false
 	}
-	fileHashCacheMu.Unlock()
+	return e.md5sum, e.sha256, true
+}
 
-	m5, s2, err := computeFileHash(path)
-	if err != nil {
-		return "", ""
-	}
-
+func storeFileHash(key string, fi os.FileInfo, md5sum, sha256sum string) {
 	fileHashCacheMu.Lock()
+	defer fileHashCacheMu.Unlock()
 	if len(fileHashCache) >= fileHashCacheMax {
 		// 环形槽位覆盖最旧条目，同键偶发提前淘汰只多一次重算，不影响正确性。
 		old := fileHashRing[fileHashCursor%fileHashCacheMax]
@@ -1247,11 +1353,35 @@ func computeFileHashCached(path string, fi os.FileInfo) (md5sum, sha256sum strin
 	fileHashCache[key] = fileHashEntry{
 		size:    fi.Size(),
 		modTime: fi.ModTime(),
-		md5sum:  m5,
-		sha256:  s2,
+		md5sum:  md5sum,
+		sha256:  sha256sum,
 	}
-	fileHashCacheMu.Unlock()
-	return m5, s2
+}
+
+// computeFileHashCached 包装 computeFileHash，命中 (路径, size, mtime) 缓存时零 I/O，
+// 未命中时用 singleflight 合并同一文件的并发计算。
+func computeFileHashCached(path string, fi os.FileInfo) (md5sum, sha256sum string) {
+	key := filepath.Clean(path)
+	if m5, s2, ok := lookupFileHash(key, fi); ok {
+		return m5, s2
+	}
+
+	flightKey := fmt.Sprintf("%s\x00%d\x00%d", key, fi.Size(), fi.ModTime().UnixNano())
+	v, _, _ := fileHashFlight.Do(flightKey, func() (any, error) {
+		// 等待期间可能已有其他请求算完并写入缓存。
+		if m5, s2, ok := lookupFileHash(key, fi); ok {
+			return fileHashResult{m5, s2}, nil
+		}
+		m5, s2, err := computeFileHash(path)
+		if err != nil {
+			// 错误不缓存：临时 I/O 故障不应污染缓存，后续请求可重试。
+			return fileHashResult{}, nil
+		}
+		storeFileHash(key, fi, m5, s2)
+		return fileHashResult{m5, s2}, nil
+	})
+	res := v.(fileHashResult)
+	return res.md5sum, res.sha256
 }
 
 // computeFileHash 用 32 KiB 缓冲区单次遍历文件，同步更新 MD5 与 SHA256 并返回两者的十六进制摘要。
@@ -1303,6 +1433,13 @@ func (s *HTTPStaticServer) hInfo(w http.ResponseWriter, r *http.Request) {
 	path := mux.Vars(r)["path"]
 	relPath := s.getRealPath(r)
 
+	// SECURITY: 先限制在 Root 内再 stat。否则 Root 外存在的文件会因后续 canAccessPath
+	// 拒绝而回 "Not found"，不存在的则回 "File not found"，构成任意路径存在性探测。
+	if !s.insideRoot(relPath) {
+		http.Error(w, "Not found", http.StatusNotFound)
+		return
+	}
+
 	fi, err := os.Stat(relPath)
 	if err != nil {
 		// 不回显 err —— 其中含服务器绝对路径。
@@ -1331,22 +1468,24 @@ func (s *HTTPStaticServer) hInfo(w http.ResponseWriter, r *http.Request) {
 		Path:    path,
 		ModTime: fi.ModTime().UnixNano() / 1e6,
 	}
+	// 目录优先判定：名为 "v1.2" 或 "notes.md" 的目录不能按扩展名归类成文件，
+	// 而无扩展名的普通文件也不应被当成目录（前端会据此选择预览组件）。
 	ext := filepath.Ext(path)
-	switch ext {
-	case ".md":
+	switch {
+	case fi.IsDir():
+		fji.Type = "dir"
+	case ext == ".md":
 		fji.Type = "markdown"
-	case ".apk":
+	case ext == ".apk":
 		fji.Type = "apk"
 		fji.Extra = parseApkInfo(relPath)
-	case ".ipa":
+	case ext == ".ipa":
 		fji.Type = "ipa"
 		if plinfo, perr := ipa.ParseIPA(relPath); perr == nil && plinfo != nil {
 			fji.Extra = plinfo
 		} else {
 			fji.Extra = nil
 		}
-	case "":
-		fji.Type = "dir"
 	default:
 		fji.Type = "text"
 	}
@@ -1371,8 +1510,8 @@ func (s *HTTPStaticServer) hZip(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Not found", http.StatusNotFound)
 		return
 	}
-	// SECURITY: accessTables 隐藏的文件不能经单文件打包绕过导出。
-	if !fi.IsDir() && !s.canAccessPath(r, target, fi.Name()) {
+	// SECURITY: accessTables 隐藏的文件或目录不能经打包通道绕过导出。
+	if !s.isRootPath(target) && !s.canAccessPath(r, target, fi.Name()) {
 		http.Error(w, "Not found", http.StatusNotFound)
 		return
 	}
@@ -1481,8 +1620,9 @@ func (s *HTTPStaticServer) hZipMulti(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		// SECURITY: accessTables 隐藏的条目（或其父目录配置了拒绝规则）不得经打包下载导出。
-		if !info.IsDir() {
+		// SECURITY: accessTables 隐藏的条目或目录（含其父目录配置的拒绝规则）
+		// 不得经打包下载导出；根目录本身没有父配置。
+		if !s.isRootPath(realPath) {
 			blocked := false
 			if dir := filepath.Dir(realPath); !s.insideRoot(dir) {
 				blocked = true
@@ -1582,9 +1722,25 @@ func (s *HTTPStaticServer) hUnzip(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// requestScheme 返回客户端实际使用的协议。服务端收到的 origin-form 请求
+// r.URL.Scheme 恒为空，必须回退到 r.TLS，否则 HTTPS 直连会被误判为 HTTP。
+func requestScheme(r *http.Request) string {
+	// absolute-form 请求的 Scheme 由客户端控制，只接受 http/https，避免把
+	// javascript:/data: 之类伪协议拼进下发的 plist 或安装页链接。
+	if r.URL != nil {
+		if scheme := strings.ToLower(r.URL.Scheme); scheme == "http" || scheme == "https" {
+			return scheme
+		}
+	}
+	if r.TLS != nil {
+		return "https"
+	}
+	return "http"
+}
+
 func combineURL(r *http.Request, path string) *url.URL {
 	return &url.URL{
-		Scheme: r.URL.Scheme,
+		Scheme: requestScheme(r),
 		Host:   r.Host,
 		Path:   path,
 	}
@@ -1619,12 +1775,8 @@ func (s *HTTPStaticServer) hPlist(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
 	baseURL := &url.URL{
-		Scheme: scheme,
+		Scheme: requestScheme(r),
 		Host:   r.Host,
 	}
 	data, err := ipa.GenerateDownloadPlist(baseURL, path, plinfo)
@@ -1646,7 +1798,7 @@ func (s *HTTPStaticServer) hIpaLink(w http.ResponseWriter, r *http.Request) {
 	}
 	var plistUrl string
 
-	if r.URL.Scheme == "https" {
+	if requestScheme(r) == "https" {
 		plistUrl = combineURL(r, "/-/ipa/plist/"+path).String()
 	} else if s.PlistProxy != "" {
 		httpPlistLink := "http://" + r.Host + "/-/ipa/plist/" + path
@@ -1663,7 +1815,7 @@ func (s *HTTPStaticServer) hIpaLink(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "text/html")
-	log.Println("PlistURL:", plistUrl)
+	log.Println("PlistURL:", util.SanitizeLogInput(plistUrl))
 	renderHTML(w, r, "ipa-install", ipaInstallHTML, map[string]string{
 		"Name":      filepath.Base(path),
 		"PlistLink": plistUrl,
@@ -1987,6 +2139,11 @@ func (s *HTTPStaticServer) buildHTTPFileInfo(info os.FileInfo, itemPath, realDir
 func (s *HTTPStaticServer) hJSONList(w http.ResponseWriter, r *http.Request) {
 	requestPath := mux.Vars(r)["path"]
 	realPath := s.getRealPath(r)
+	// 目录自身被 accessTables 隐藏时不得枚举其内容（与文件通道语义一致）。
+	if !s.isRootPath(realPath) && !s.canAccessPath(r, realPath, filepath.Base(realPath)) {
+		http.Error(w, "Not found", http.StatusNotFound)
+		return
+	}
 	// 目录的根相对斜杠形式（共享根为空串）。搜索索引与目录大小缓存都以
 	// 文件系统相对路径为键，而 requestPath 是 URL 形式且带 --prefix，两者不可混用。
 	relDir := s.relFromRoot(realPath)
@@ -2596,11 +2753,7 @@ func (s *HTTPStaticServer) hVideoPlayer(w http.ResponseWriter, r *http.Request) 
 
 	fileName := filepath.Base(path)
 
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
-	videoURL := fmt.Sprintf("%s://%s/%s", scheme, r.Host, path)
+	videoURL := fmt.Sprintf("%s://%s/%s", requestScheme(r), r.Host, path)
 
 	renderHTML(w, r, "video-player", videoPlayerHTML, map[string]any{
 		"FileName":  fileName,

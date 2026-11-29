@@ -299,6 +299,14 @@ func main() {
 		slog.Info("url prefix configured", slog.String("prefix", gcfg.Prefix))
 	}
 
+	// TLS 参数必须成对：只给 --cert 或 --key 时旧逻辑静默按明文 HTTP 启动，
+	// 运维会误以为已启用加密而把凭据与文件暴露在网络上。
+	if (gcfg.Cert == "") != (gcfg.Key == "") {
+		slog.Error("TLS requires both --cert and --key; refusing to start with TLS half-configured",
+			slog.String("cert", gcfg.Cert), slog.String("key", gcfg.Key))
+		os.Exit(1)
+	}
+
 	// Root 统一转绝对路径：相对 root（默认 ./）时 insideRoot 的前缀比较会误判全部
 	// 子路径（Join("./","x")="x" 与 Clean 后的 "." 不构成前缀关系），文件 GET/上传/
 	// 删除一律 400/403；绝对化同时保证 WebDAV chroot 与日志路径口径一致。
@@ -498,7 +506,7 @@ func main() {
 		auth.FrontendFS = frontendDistFS
 		loginStateObj = auth.LoadLoginCredentials(db)
 		// 登录路由必须在 catch-all 之前注册，否则 mux 不会把 /-/login 交给它
-		auth.RegisterLoginRoutes(router, loginStateObj, true)
+		auth.RegisterLoginRoutes(router, loginStateObj, true, gcfg.Prefix)
 		hdlr = auth.LoginAuthMiddleware(gcfg.Prefix, loginStateObj, hdlr)
 
 		// WebDAV 与管理 API 都依赖 loginStateObj，共用同一个 SQLite 句柄
@@ -516,10 +524,16 @@ func main() {
 		}
 
 		webdavSrv := webdav.NewWebdavServer(gcfg.Root, webdavState, usageStateObj)
+		// mux 的子路由只做同步匹配、不改写 r.URL.Path；--prefix 部署时 WebDAV 内部
+		// 硬编码的 "/dav/" 判断与 x/net/webdav 的 Prefix 都必须看到去掉 prefix 的路径。
+		var webdavHandler http.Handler = webdavSrv
+		if gcfg.Prefix != "" {
+			webdavHandler = http.StripPrefix(gcfg.Prefix, webdavSrv)
+		}
 		// 挂到子路由上让各动词共用 handler；PathPrefix 已含开头 "/dav/"，尾部通配是隐式的。
-		router.PathPrefix("/dav/").Handler(webdavSrv)
+		router.PathPrefix("/dav/").Handler(webdavHandler)
 		// gvfs 在发现阶段会不带尾斜杠探测该 collection
-		router.Handle("/dav", webdavSrv)
+		router.Handle("/dav", webdavHandler)
 		// 管理 API 位于登录闸门之后，未认证请求会重定向到 /-/login
 		admin.RegisterRoutes(router, &admin.API{
 			Login:     loginStateObj,
@@ -527,6 +541,7 @@ func main() {
 			Usage:     usageStateObj,
 			Root:      gcfg.Root,
 			LocalAddr: gcfg.Addr,
+			Prefix:    gcfg.Prefix,
 			FRP:       frpClient,
 			Version:   VERSION,
 		})
@@ -699,13 +714,15 @@ func main() {
 	}
 
 	// proxyproto 包装 listener 支持 PROXY protocol，使 FRP 开启时能传入真实客户端 IP；
-	// SECURITY: 只接受 loopback/私网来源的 PROXY 头，公网连接按普通连接处理，防伪造源 IP。
+	// SECURITY: 只信任 loopback 来源的 PROXY 头。同网段任意主机都能连到本机地址，
+	// 若信任私网来源，它们可伪造 127.0.0.1 绕过 localhost-only 接口与来源 IP 限流。
+	// FRP client 在本机连入（loopback），真实 IP 传递仍然有效；公网连接按普通连接处理。
 	proxyLn := &proxyproto.Listener{
 		Listener: ln,
 		Policy: func(upstream net.Addr) (proxyproto.Policy, error) {
 			host, _, _ := net.SplitHostPort(upstream.String())
 			ip := net.ParseIP(host)
-			if ip != nil && (ip.IsLoopback() || util.IsPrivateIP(ip)) {
+			if ip != nil && ip.IsLoopback() {
 				return proxyproto.USE, nil
 			}
 			return proxyproto.IGNORE, nil

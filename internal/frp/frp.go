@@ -7,8 +7,10 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"sync"
@@ -25,7 +27,7 @@ type FRPClient struct {
 	enabled    bool
 	cfg        *FRPConfig
 	running    bool
-	ctx        context.Context       // 当前运行轮次的 ctx，用于重启循环判断是否已被取代
+	ctx        context.Context // 当前运行轮次的 ctx，用于重启循环判断是否已被取代
 	cancel     context.CancelFunc
 	service    *client.Service
 	stopCh     chan struct{}
@@ -86,22 +88,51 @@ func (c *FRPClient) registeredProxyName() string {
 func (c *FRPClient) getOrCreateEncryptionKey() ([]byte, error) {
 	keyFile := "frp-encryption.key"
 
-	if data, err := os.ReadFile(keyFile); err == nil {
-		if len(data) == 32 {
-			return data, nil
-		}
-	}
-
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		return nil, fmt.Errorf("generate encryption key: %w", err)
 	}
 
-	if err := os.WriteFile(keyFile, key, 0600); err != nil {
+	// 始终用 O_EXCL 抢创建：并发 SaveToDB 若各自生成 key，会有一半密文在重启后
+	// 无法解密。抢输的一方等待胜者写完并回读同一把 key；已存在但长度异常的
+	// key 文件视为损坏并 fail-closed，绝不覆盖——覆盖后旧密文将永久不可解。
+	f, err := os.OpenFile(keyFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return readCompleteEncryptionKey(keyFile)
+		}
 		return nil, fmt.Errorf("save encryption key: %w", err)
 	}
-
+	if _, err := f.Write(key); err != nil {
+		f.Close()
+		os.Remove(keyFile)
+		return nil, fmt.Errorf("save encryption key: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(keyFile)
+		return nil, fmt.Errorf("save encryption key: %w", err)
+	}
 	return key, nil
+}
+
+// readCompleteEncryptionKey 读取已存在的 key 文件。创建者可能刚用 O_EXCL 建好文件
+// 但尚未写完，因此短暂等待其达到完整长度；超时仍不完整则按损坏处理（fail-closed）。
+func readCompleteEncryptionKey(keyFile string) ([]byte, error) {
+	deadline := time.Now().Add(time.Second)
+	for {
+		data, err := os.ReadFile(keyFile)
+		if err == nil {
+			if len(data) == 32 {
+				return data, nil
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("read encryption key: %w", err)
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("encryption key %s is corrupted or incomplete (want 32 bytes); restore or remove it", keyFile)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func (c *FRPClient) encryptToken(plaintext string) (string, error) {
@@ -134,47 +165,60 @@ func (c *FRPClient) encryptToken(plaintext string) (string, error) {
 }
 
 func (c *FRPClient) decryptToken(encoded string) (string, error) {
+	value, _, err := c.decryptTokenClassified(encoded)
+	return value, err
+}
+
+// decryptTokenClassified 返回值、是否可安全迁移为密文以及错误。
+// 只有「确定是旧版明文」的输入才可迁移：短值或非 base64。长度≥32 且是合法
+// base64 但 AEAD 校验失败时，无法区分旧明文与「密钥丢失后的密文」——后者若
+// 被再次加密，原密文将被永久覆盖且无从恢复，因此标记为不可迁移，原样保留。
+func (c *FRPClient) decryptTokenClassified(encoded string) (string, bool, error) {
 	if encoded == "" {
-		return "", nil
+		return "", false, nil
 	}
 
-	// 过短或非 base64 的值按明文处理（旧格式）。
+	// 过短或非 base64 的值按明文处理（旧格式），可安全迁移。
 	if len(encoded) < 32 {
-		return encoded, nil
+		return encoded, true, nil
 	}
 
 	ciphertext, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
-		return encoded, nil
+		return encoded, true, nil
 	}
 
 	key, err := c.getOrCreateEncryptionKey()
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 
 	block, err := aes.NewCipher(key)
 	if err != nil {
-		return "", fmt.Errorf("create cipher: %w", err)
+		return "", false, fmt.Errorf("create cipher: %w", err)
 	}
 
 	aesGCM, err := cipher.NewGCM(block)
 	if err != nil {
-		return "", fmt.Errorf("create GCM: %w", err)
+		return "", false, fmt.Errorf("create GCM: %w", err)
 	}
 
 	nonceSize := aesGCM.NonceSize()
 	if len(ciphertext) < nonceSize {
-		return encoded, nil
+		return encoded, true, nil
 	}
 
 	nonce, ciphertext := ciphertext[:nonceSize], ciphertext[nonceSize:]
 	plaintext, err := aesGCM.Open(nil, nonce, ciphertext, nil)
 	if err != nil {
-		return "", fmt.Errorf("decrypt: %w", err)
+		// 旧版明文 token 若长度≥32 且恰好是合法 base64（纯字母数字很常见），
+		// 会走到这里；按历史明文处理，否则升级后整个 FRP 配置无法加载。
+		// 不迁移：也可能只是密钥文件丢失，重加密会毁掉仍有恢复可能的密文。
+		log.Printf("frp: stored auth token is not a valid ciphertext, using it as legacy plaintext (kept as-is)")
+		return encoded, false, nil
 	}
 
-	return string(plaintext), nil
+	return string(plaintext), false, nil
 }
 
 // LoadFromDB 从数据库加载 FRP 配置及启用状态。
@@ -202,11 +246,12 @@ func (c *FRPClient) LoadFromDB() (*FRPConfig, bool, error) {
 	}
 
 	// 明文 token 就地迁移为加密格式。
-	cfg.AuthToken, err = c.decryptToken(encryptedToken)
+	var migratable bool
+	cfg.AuthToken, migratable, err = c.decryptTokenClassified(encryptedToken)
 	if err != nil {
 		return nil, false, fmt.Errorf("decrypt auth token: %w", err)
 	}
-	if encryptedToken != "" && encryptedToken == cfg.AuthToken {
+	if migratable && encryptedToken != "" && encryptedToken == cfg.AuthToken {
 		if err := c.SaveToDB(&cfg, enabled); err != nil {
 			log.Printf("frp: failed to migrate auth token to encrypted format: %v", err)
 		} else {
@@ -245,13 +290,14 @@ func (c *FRPClient) UpdateConfig(cfg *FRPConfig) error {
 
 	c.mu.Lock()
 	c.cfg = cfg
+	enabled := c.enabled
 	c.mu.Unlock()
 
-	if err := c.SaveToDB(cfg, c.enabled); err != nil {
+	if err := c.SaveToDB(cfg, enabled); err != nil {
 		log.Printf("FRP save config to DB error: %v", err)
 	}
 
-	if c.enabled && cfg != nil {
+	if enabled && cfg != nil {
 		return c.Start()
 	}
 	return nil
@@ -318,6 +364,11 @@ func (c *FRPClient) Start() error {
 	proxyCfg.LocalIP = c.cfg.LocalIP
 	proxyCfg.LocalPort = c.cfg.LocalPort
 
+	// 在持锁期间快照日志字段：goroutine 里直接读 c.cfg 会与 UpdateConfig 的替换产生数据竞争。
+	localIP, localPort := c.cfg.LocalIP, c.cfg.LocalPort
+	serverAddr, remotePort := c.cfg.ServerAddr, c.cfg.RemotePort
+	proxyName := c.registeredProxyName()
+
 	ctx, cancel := context.WithCancel(context.Background())
 	c.ctx = ctx
 	c.cancel = cancel
@@ -369,8 +420,7 @@ func (c *FRPClient) Start() error {
 		}()
 
 		log.Printf("FRP client starting: %s:%d -> %s:%d (proxy: %s)",
-			c.cfg.LocalIP, c.cfg.LocalPort,
-			c.cfg.ServerAddr, c.cfg.RemotePort, c.registeredProxyName())
+			localIP, localPort, serverAddr, remotePort, proxyName)
 
 		if err := svc.Run(ctx); err != nil {
 			log.Printf("FRP client error: %v", err)

@@ -32,11 +32,10 @@ func TestRound10VerifyReturnsFreshAccount(t *testing.T) {
 		t.Fatal("first verify should succeed")
 	}
 
-	// 破坏存储哈希（证明第二次走缓存）+ 修改账号属性。
+	// 只改属性、不改哈希：第二次应命中缓存，但返回当前快照。
 	st.mu.Lock()
 	for i := range st.data.Accounts {
 		if st.data.Accounts[i].ID == acc.ID {
-			st.data.Accounts[i].PasswordSHA = "$2a$10$corruptedcorruptedcorruptedcorruptedcorruptedcorruptedco"
 			st.data.Accounts[i].ReadOnly = true
 			st.data.Accounts[i].Remark = "after"
 		}
@@ -49,6 +48,19 @@ func TestRound10VerifyReturnsFreshAccount(t *testing.T) {
 	}
 	if !got.ReadOnly || got.Remark != "after" {
 		t.Errorf("verify returned stale account snapshot: readOnly=%v remark=%q", got.ReadOnly, got.Remark)
+	}
+
+	// 哈希被改动（等价于管理员重置密码）后，缓存中的旧密码必须立即失效，
+	// 即使旧校验请求曾把缓存写回。
+	st.mu.Lock()
+	for i := range st.data.Accounts {
+		if st.data.Accounts[i].ID == acc.ID {
+			st.data.Accounts[i].PasswordSHA = "$2a$10$corruptedcorruptedcorruptedcorruptedcorruptedcorruptedco"
+		}
+	}
+	st.mu.Unlock()
+	if _, ok := st.VerifyWebdav("admin", pw); ok {
+		t.Fatal("cache must not authenticate after password hash changed")
 	}
 }
 

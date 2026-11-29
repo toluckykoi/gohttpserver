@@ -162,6 +162,12 @@ func (rw *responseWriter) Flush() {
 	}
 }
 
+// Unwrap 暴露底层 ResponseWriter，让 http.ResponseController（Hijack/SetWriteDeadline 等）
+// 能穿透这层包装，而不是因为不识别包装类型而失败。
+func (rw *responseWriter) Unwrap() http.ResponseWriter {
+	return rw.ResponseWriter
+}
+
 // ReadFrom 保留 sendfile/零拷贝路径，退回 io.Copy 会让大文件下载多一次用户态拷贝。
 func (rw *responseWriter) ReadFrom(src io.Reader) (int64, error) {
 	if rf, ok := rw.ResponseWriter.(io.ReaderFrom); ok {

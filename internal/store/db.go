@@ -3,6 +3,8 @@ package store
 import (
 	"database/sql"
 	"fmt"
+	"os"
+	"runtime"
 
 	_ "modernc.org/sqlite"
 )
@@ -93,5 +95,24 @@ func OpenDB(path string) (*sql.DB, error) {
 	}
 	// 迁移语句报错说明已应用过，忽略。
 	db.Exec(migrationSQL)
+	// 库内含密码哈希、WebDAV 凭据密文与 FRP token；默认 0644 会让同机其他
+	// 用户直接读走。WAL/SHM 由 SQLite 按库文件权限创建，一并收紧更稳妥。
+	if err := restrictDBFilePermissions(path); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return db, nil
+}
+
+// restrictDBFilePermissions 把库及其 WAL/SHM 收敛到 0600（Windows 无 Unix 权限位）。
+func restrictDBFilePermissions(path string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	for _, p := range []string{path, path + "-wal", path + "-shm"} {
+		if err := os.Chmod(p, 0o600); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("restrict permissions on %q: %w", p, err)
+		}
+	}
+	return nil
 }

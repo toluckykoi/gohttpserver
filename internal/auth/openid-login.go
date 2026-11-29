@@ -76,6 +76,13 @@ func safeNextURL(r *http.Request, next string) string {
 	if next == "" {
 		return "/"
 	}
+	// 浏览器按 WHATWG 规则会删除 URL 中的 TAB/CR/LF："/\t/evil.com" 会被
+	// 解析成 "//evil.com"。在进入任何分支前直接拒绝全部控制字符。
+	for _, c := range next {
+		if c < 0x20 || c == 0x7f {
+			return "/"
+		}
+	}
 	if strings.HasPrefix(next, "/") && !strings.HasPrefix(next, "//") {
 		if strings.Contains(next, "\\") {
 			return "/"

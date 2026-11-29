@@ -2,7 +2,9 @@ package webdav
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -34,6 +36,53 @@ type UsageState struct {
 	used   map[string]int64
 	db     *sql.DB
 	dbPath string // 供测试重开同一 DB 验证持久化
+	// pathLocks 按 (账号, 绝对路径) 串行化写入/删除，避免并发 DELETE 双扣、
+	// 同路径并发 PUT 的 oldSize 快照互相覆盖。
+	pathLocks keyedLocker
+}
+
+// keyedLocker 是按 key 的互斥锁（同一 key 不可嵌套获取）；无人持有时自动回收条目。
+type keyedLocker struct {
+	mu    sync.Mutex
+	locks map[string]*keyedLockEntry
+}
+
+type keyedLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// Lock 获取 key 的锁并返回幂等的释放函数。
+func (l *keyedLocker) Lock(key string) func() {
+	l.mu.Lock()
+	if l.locks == nil {
+		l.locks = make(map[string]*keyedLockEntry)
+	}
+	e := l.locks[key]
+	if e == nil {
+		e = &keyedLockEntry{}
+		l.locks[key] = e
+	}
+	e.refs++
+	l.mu.Unlock()
+
+	e.mu.Lock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			e.mu.Unlock()
+			l.mu.Lock()
+			e.refs--
+			if e.refs == 0 {
+				delete(l.locks, key)
+			}
+			l.mu.Unlock()
+		})
+	}
+}
+
+func (s *UsageState) lockPath(accountID, absPath string) func() {
+	return s.pathLocks.Lock(accountID + "\x00" + filepath.Clean(absPath))
 }
 
 // LoadUsageState 读取 storage_usage 表。
@@ -227,6 +276,27 @@ func (q *quotaFileSystem) Mkdir(ctx context.Context, name string, perm os.FileMo
 	return q.inner.Mkdir(ctx, name, perm)
 }
 
+// createTempFileWithPerm 在 dir 下创建唯一临时文件，并用 perm 打开（最终权限由 umask 决定）。
+// os.CreateTemp 固定 0600，会让 WebDAV 上传的文件与直接落盘（0666&^umask）的权限模型不一致，
+// 同机其他账号读共享目录时会被拒绝。
+func createTempFileWithPerm(dir, base string, perm os.FileMode) (*os.File, error) {
+	var suffix [8]byte
+	for i := 0; i < 100; i++ {
+		if _, err := rand.Read(suffix[:]); err != nil {
+			return nil, err
+		}
+		name := filepath.Join(dir, "."+base+".davtmp-"+hex.EncodeToString(suffix[:]))
+		f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		if err == nil {
+			return f, nil
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return nil, err
+		}
+	}
+	return nil, errors.New("webdav: could not create unique temporary file")
+}
+
 // OpenFile 包装内层返回的 File 以便 Close 时对账字节差，写操作一律记账（不限量账号也需显示用量）。
 // 读通道以 404 拒绝服务器私有文件与 .ghs.yml；整体替换型写先写同目录临时文件、Close 成功再改名，
 // 避免上传中途断连把已有文件截断为零字节。
@@ -247,16 +317,30 @@ func (q *quotaFileSystem) OpenFile(ctx context.Context, name string, flag int, p
 	// 必须在 inner.OpenFile 之前取旧文件大小：O_TRUNC 会先截断，之后再 Stat 就拿不到原值。
 	// 仅当解析结果确实落在 chroot 内才启用临时文件/记账通道；路径逃逸时回退 inner.OpenFile。
 	var oldSize int64
+	var oldMode os.FileMode
+	var existed bool
 	var absPath string
+	var pathUnlock func()
 	if isWrite {
 		if joined, inside := q.resolveInRoot(name); inside {
 			absPath = joined
-			// preflightPut 已 stat 过同一目标的旧大小时直接复用，否则退回自行 stat。
-			if pi, ok := ctx.Value(putOldSizeKey{}).(putOldSizeInfo); ok && pi.absPath == absPath {
-				oldSize = pi.size
-			} else if info, statErr := os.Stat(absPath); statErr == nil && info != nil {
-				oldSize = info.Size()
+			if q.state != nil {
+				// 同一路径的 PUT/DELETE 必须串行：oldSize 快照与 Close 记账
+				// 之间若有并发删除，会重复扣减或按过期快照记错账。
+				pathUnlock = q.state.lockPath(q.accountID, absPath)
 			}
+			// 取锁后必须重新 stat：preflightPut 与这里的加锁之间目标可能被并发
+			// 删除/覆盖，复用 preflight 的旧大小会让 Close 按过期快照记账。
+			if info, statErr := os.Stat(absPath); statErr == nil && info != nil {
+				oldSize = info.Size()
+				oldMode = info.Mode().Perm()
+				existed = true
+			}
+		}
+	}
+	releaseOnError := func() {
+		if pathUnlock != nil {
+			pathUnlock()
 		}
 	}
 
@@ -264,16 +348,27 @@ func (q *quotaFileSystem) OpenFile(ctx context.Context, name string, flag int, p
 	var tmpPath string
 	var inner gdav.File
 	if isWrite && absPath != "" && flag&(os.O_TRUNC|os.O_CREATE) != 0 {
-		tmp, err := os.CreateTemp(filepath.Dir(absPath), "."+filepath.Base(absPath)+".davtmp-*")
+		tmp, err := createTempFileWithPerm(filepath.Dir(absPath), filepath.Base(absPath), perm)
 		if err != nil {
+			releaseOnError()
 			return nil, err
 		}
 		tmpPath = tmp.Name()
 		inner = tmp // *os.File 满足 gdav.File 全部方法
+		if existed {
+			// 覆盖已有文件应保留其权限位；否则 0600 的私有文件会被换成 0666。
+			if err := os.Chmod(tmpPath, oldMode); err != nil {
+				tmp.Close()
+				os.Remove(tmpPath) // 已创建的临时文件必须在失败路径清理，否则残留可见垃圾
+				releaseOnError()
+				return nil, err
+			}
+		}
 	} else {
 		var err error
 		inner, err = q.inner.OpenFile(ctx, name, flag, perm)
 		if err != nil {
+			releaseOnError()
 			return nil, err
 		}
 	}
@@ -292,7 +387,10 @@ func (q *quotaFileSystem) OpenFile(ctx context.Context, name string, flag int, p
 	// 这里按当前用量给出本次写入的净增量上限，在写入边界硬性中断，堵住配额绕过。
 	allowedDelta := int64(-1) // -1 表示不限量
 	if preflight > 0 {
-		allowedDelta = preflight - stateRef.Get(acct) - oldSize
+		// used 已包含旧文件大小；覆盖写会在提交时释放 oldSize，因此本次允许的
+		// 净增量是 quota-(used-oldSize)。原先多减一次 oldSize，导致配额内的覆盖
+		// 写被误判超限（且 Close 曾用空临时文件覆盖原文件）。
+		allowedDelta = preflight - (stateRef.Get(acct) - oldSize)
 		if allowedDelta < 0 {
 			allowedDelta = 0
 		}
@@ -306,6 +404,7 @@ func (q *quotaFileSystem) OpenFile(ctx context.Context, name string, flag int, p
 		tmpPath:      tmpPath,
 		allowedDelta: allowedDelta,
 		transfer:     transfer,
+		unlock:       pathUnlock,
 		onClose: func() error {
 			info, statErr := os.Stat(absPath)
 			if statErr != nil {
@@ -336,8 +435,17 @@ func (q *quotaFileSystem) RemoveAll(ctx context.Context, name string) error {
 	if err := q.checkWriteAllowed(name); err != nil {
 		return err
 	}
+	if q.hasProtectedDescendant(name) {
+		return errors.New("webdav: cannot delete a directory containing server-protected files")
+	}
 	abs, inside := q.resolveInRoot(name)
 	var removed int64
+	if inside && q.state != nil {
+		// walkSize→删除→扣减必须原子：两个并发 DELETE 会各自统计同一份数据，
+		// 把用量扣减两次（可能直接扣到 0，掩盖他人仍占用的额度）。
+		unlock := q.state.lockPath(q.accountID, abs)
+		defer unlock()
+	}
 	if inside {
 		removed, _ = walkSize(abs) // 忽略错误：部分和聊胜于无
 	} else {
@@ -390,6 +498,7 @@ type quotaFile struct {
 	written      int64
 	transfer     *bodyTransferState
 	onClose      func() error
+	unlock       func()
 	closed       bool
 	writeErr     error
 }
@@ -405,6 +514,9 @@ func (f *quotaFile) Write(p []byte) (int, error) {
 	if f.allowedDelta >= 0 {
 		remaining = f.allowedDelta - f.written
 		if remaining <= 0 {
+			// 必须记录 writeErr：否则 Close 会把 0 字节临时文件 rename 到目标路径，
+			// 静默清空原文件（Coverity/CL-2024 类数据丢失）。
+			f.writeErr = ErrInsufficientCapacity
 			return 0, ErrInsufficientCapacity
 		}
 		if remaining < int64(len(p)) {
@@ -437,6 +549,10 @@ func (f *quotaFile) Close() error {
 		return err
 	}
 	f.closed = true
+	if f.unlock != nil {
+		// 记账完成后再释放路径锁（defer 在 return 前执行）。
+		defer f.unlock()
+	}
 
 	if f.writeErr != nil || f.transfer.transferFailed() {
 		// 写入失败或请求体传输中断：丢弃临时文件，目标文件保持原样。
@@ -566,20 +682,33 @@ func (q *quotaFileSystem) handleSameFileCopy(w http.ResponseWriter, r *http.Requ
 
 	srcAbs, srcInside := q.resolveInRoot(src)
 	dstAbs, dstInside := q.resolveInRoot(dst)
+	if !srcInside || !dstInside {
+		return false
+	}
+	srcInfo, err := os.Stat(srcAbs)
+	if err != nil {
+		return false // 源不存在，交给 gdav 返回 404
+	}
+	// 目录 COPY 到自身子树会让 gdav 递归 1000 层（每层再复制），单请求即可
+	// 创建海量目录并返回 500；RFC 4918 也禁止该操作。根目录同样适用：
+	// 任何目标都在根之下，先做子树判断再让根跳过同文件检查。
+	if srcInfo.IsDir() && isUnderDir(dstAbs, srcAbs) {
+		http.Error(w, "cannot copy a directory into its own subtree", http.StatusForbidden)
+		return true
+	}
+	if srcInfo.IsDir() && q.hasProtectedDescendant(src) {
+		http.Error(w, "cannot copy a directory containing server-protected files", http.StatusForbidden)
+		return true
+	}
 	// chroot 根（"." 等解析到根的形式）不参与同文件判定，交回 gdav 由其
 	// Dir 层根守卫处理。
-	if !srcInside || !dstInside ||
-		filepath.Clean(srcAbs) == filepath.Clean(q.root) ||
+	if filepath.Clean(srcAbs) == filepath.Clean(q.root) ||
 		filepath.Clean(dstAbs) == filepath.Clean(q.root) {
 		return false
 	}
 	dstInfo, err := os.Stat(dstAbs)
 	if err != nil {
 		return false // 目标不存在，属正常 COPY
-	}
-	srcInfo, err := os.Stat(srcAbs)
-	if err != nil {
-		return false // 源不存在，交给 gdav 返回 404
 	}
 	if !os.SameFile(srcInfo, dstInfo) {
 		return false
@@ -648,9 +777,28 @@ func (q *quotaFileSystem) handleMove(w http.ResponseWriter, r *http.Request) boo
 		return true
 	}
 
+	// MOVE 绕过 gdav 的 OpenFile/RemoveAll，必须自己持有路径锁，否则与并发
+	// PUT/DELETE 交错时按旧快照统计，用量会漂移。按路径字典序取锁避免死锁。
+	if q.state != nil {
+		first, second := filepath.Clean(srcAbs), filepath.Clean(dstAbs)
+		if second < first {
+			first, second = second, first
+		}
+		unlockFirst := q.state.lockPath(q.accountID, first)
+		defer unlockFirst()
+		if second != first {
+			unlockSecond := q.state.lockPath(q.accountID, second)
+			defer unlockSecond()
+		}
+	}
+
 	srcInfo, err := os.Stat(srcAbs)
 	if err != nil {
 		http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
+		return true
+	}
+	if srcInfo.IsDir() && q.hasProtectedDescendant(src) {
+		http.Error(w, "cannot move a directory containing server-protected files", http.StatusForbidden)
 		return true
 	}
 
@@ -666,6 +814,11 @@ func (q *quotaFileSystem) handleMove(w http.ResponseWriter, r *http.Request) boo
 				return true
 			}
 			w.WriteHeader(http.StatusNoContent)
+			return true
+		}
+		// 覆盖目标目录会随 aside 清理一并删除其中的 .ghs.yml/DB，必须先拒绝。
+		if dstInfo.IsDir() && q.hasProtectedDescendant(dst) {
+			http.Error(w, "cannot overwrite a directory containing server-protected files", http.StatusForbidden)
 			return true
 		}
 		if r.Header.Get("Overwrite") != "T" {
@@ -777,6 +930,33 @@ func (q *quotaFileSystem) checkWriteAllowed(name string) error {
 		return fmt.Errorf("webdav: %q is a protected system file", base)
 	}
 	return nil
+}
+
+// hasProtectedDescendant 判断目录（含任意深度）内是否有受保护的私有文件。
+// 删除/MOVE/COPY 目录时只按 basename 检查会把 .ghs.yml 或服务器 DB 一并带走。
+func (q *quotaFileSystem) hasProtectedDescendant(name string) bool {
+	abs, inside := q.resolveInRoot(name)
+	if !inside {
+		return false
+	}
+	info, err := os.Lstat(abs)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	found := false
+	_ = filepath.WalkDir(abs, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || path == abs {
+			return nil
+		}
+		base := d.Name()
+		if isAccessConfNameWindows(base) || isServerStateNameWebdav(base) ||
+			(q.protectSystemFiles && isProtectedFilename(base)) {
+			found = true
+			return fs.SkipAll
+		}
+		return nil
+	})
+	return found
 }
 
 // checkReadAllowed 与 ProtectSystemFiles 开关无关地拦截经 WebDAV 读取服务器私有文件与 .ghs.yml。

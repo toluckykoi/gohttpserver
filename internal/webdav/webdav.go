@@ -191,7 +191,7 @@ func (s *WebdavServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		s.verifyLimiter.fail(util.GetClientIP(r))
 		log.Printf("webdav: auth failed for user=%q from %s (%s %s)",
-			util.SanitizeLogInput(user), util.GetClientIP(r), r.Method, r.URL.Path)
+			util.SanitizeLogInput(user), util.GetClientIP(r), r.Method, util.SanitizeLogInput(r.URL.Path))
 		writeBasicChallenge(w)
 		http.Error(w, "WebDAV authentication required", http.StatusUnauthorized)
 		return
@@ -202,7 +202,8 @@ func (s *WebdavServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case "PUT", "DELETE", "MKCOL", "MOVE", "COPY", "PROPPATCH":
 		log.Printf("webdav: %s %s by user=%q (remark=%q) from %s",
-			r.Method, r.URL.Path, acc.Username, acc.Remark, util.GetClientIP(r))
+			r.Method, util.SanitizeLogInput(r.URL.Path),
+			util.SanitizeLogInput(acc.Username), util.SanitizeLogInput(acc.Remark), util.GetClientIP(r))
 	}
 
 	// 每账号 chroot：把文件操作限制在账号的 root_path 内。
@@ -233,19 +234,13 @@ func (s *WebdavServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// 用 Content-Length 预检配额；谎报长度或分块传输的客户端由 quotaFileSystem 的写入后检查兜底。
 	if r.Method == "PUT" && acc.QuotaBytes > 0 {
-		oldSize, targetAbs, err := s.preflightPut(r, acc, accountRoot)
-		if err != nil {
+		if err := s.preflightPut(r, acc, accountRoot); err != nil {
 			status := http.StatusInternalServerError
 			if errors.Is(err, ErrInsufficientCapacity) {
 				status = http.StatusInsufficientStorage // 507
 			}
 			http.Error(w, err.Error(), status)
 			return
-		}
-		// 把预检 stat 到的旧大小带入请求 context，OpenFile 对同一目标不再重复 stat。
-		if targetAbs != "" {
-			r = r.WithContext(context.WithValue(r.Context(), putOldSizeKey{},
-				putOldSizeInfo{absPath: targetAbs, size: oldSize}))
 		}
 	}
 
@@ -280,24 +275,18 @@ func (s *WebdavServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // preflightPut 用 Content-Length 做快速配额预检，写入后的记账由 FileSystem 包装层完成。
 // 返回预检时 stat 到的目标绝对路径与覆盖前大小供 OpenFile 复用；目标不存在或为目录时返回 ""。
-func (s *WebdavServer) preflightPut(r *http.Request, acc WebdavAccount, accountRoot string) (int64, string, error) {
+func (s *WebdavServer) preflightPut(r *http.Request, acc WebdavAccount, accountRoot string) error {
 	if s.usage == nil || r.ContentLength < 0 {
-		return 0, "", nil
+		return nil
 	}
 	used := s.usage.Get(acc.ID)
 	// 扣除旧文件大小：用 1KB 覆盖 2GB 文件时不应按 +2GB 拒绝。
 	var oldSize int64
-	injectable := false
 	target := filepath.Join(accountRoot, urlPathClean(r.URL.Path))
 	if info, err := os.Stat(target); err == nil && info != nil {
 		oldSize = info.Size()
-		injectable = !info.IsDir()
 	}
-	err := preflightQuota(used, acc.QuotaBytes, oldSize, r.ContentLength)
-	if injectable {
-		return oldSize, target, err
-	}
-	return 0, "", err
+	return preflightQuota(used, acc.QuotaBytes, oldSize, r.ContentLength)
 }
 
 // writeBasicChallenge 设置质询响应头，让 Windows/Finder/RaiDrive 弹出凭据输入框而不是静默失败。

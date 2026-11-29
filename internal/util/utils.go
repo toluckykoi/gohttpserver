@@ -8,10 +8,11 @@ import (
 	"sync"
 )
 
-// SanitizeLogInput 记录日志前剥离用户可控输入中的控制字符，防止构造文件名注入日志。
+// SanitizeLogInput 记录日志前剥离全部控制字符（含换行、回车、制表符与 DEL），
+// 防止攻击者用文件名中的 %0A/%0D 伪造日志行。
 func SanitizeLogInput(s string) string {
 	return strings.Map(func(r rune) rune {
-		if r < 32 && r != '\t' && r != '\n' && r != '\r' {
+		if r < 32 || r == 127 {
 			return -1
 		}
 		return r
