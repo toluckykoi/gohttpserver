@@ -1,6 +1,7 @@
 package util
 
 import (
+	"bytes"
 	"compress/gzip"
 	"io"
 	"net/http"
@@ -24,18 +25,92 @@ var gzipWriterPool = sync.Pool{
 var compressibleExt = []string{".js", ".mjs", ".css", ".html", ".svg", ".json", ".map", ".txt", ".ico"}
 
 func compressiblePath(p string) bool {
-	lower := strings.ToLower(p)
-	for _, ext := range compressibleExt {
-		if strings.HasSuffix(lower, ext) {
+	// 只比较扩展名，避免为每个静态请求把整条 URL 小写化。
+	dot := strings.LastIndexByte(p, '.')
+	if dot < 0 || dot < strings.LastIndexByte(p, '/') {
+		return false
+	}
+	ext := p[dot:]
+	for _, candidate := range compressibleExt {
+		if strings.EqualFold(ext, candidate) {
 			return true
 		}
 	}
 	return false
 }
 
+// 内嵌前端产物在进程生命周期内不可变，压缩结果可安全地按路径缓存。
+// 每次 SPA 首屏都会请求近 1MB 的 JS/CSS，重复 gzip 是纯 CPU 浪费；
+// 缓存放在 StaticAssets 闭包内，测试或多次挂载互不串扰。
+const (
+	staticGzipCacheMaxEntries = 128
+	staticGzipCacheMaxBytes   = 32 << 20
+	staticGzipCacheMaxEntry   = 4 << 20
+)
+
+type cachedGzipAsset struct {
+	body        []byte
+	contentType string
+}
+
+type staticGzipCache struct {
+	mu     sync.Mutex
+	items  map[string]*cachedGzipAsset
+	ring   [staticGzipCacheMaxEntries]string
+	cursor int
+	bytes  int
+}
+
+func (c *staticGzipCache) get(key string) *cachedGzipAsset {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.items[key]
+}
+
+// put 按环形槽位淘汰最旧条目；条目数与总字节数都有硬上限，避免异常路径撑爆内存。
+func (c *staticGzipCache) put(key string, entry *cachedGzipAsset) {
+	if entry == nil || len(entry.body) == 0 || len(entry.body) > staticGzipCacheMaxEntry {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.items == nil {
+		c.items = make(map[string]*cachedGzipAsset)
+	}
+	if old, ok := c.items[key]; ok {
+		c.bytes -= len(old.body)
+		delete(c.items, key)
+	}
+	for len(c.items) >= staticGzipCacheMaxEntries || c.bytes+len(entry.body) > staticGzipCacheMaxBytes {
+		slot := c.cursor % staticGzipCacheMaxEntries
+		c.cursor++
+		oldKey := c.ring[slot]
+		c.ring[slot] = ""
+		if old, ok := c.items[oldKey]; ok {
+			c.bytes -= len(old.body)
+			delete(c.items, oldKey)
+			continue
+		}
+		// 环形槽位可能已被同一 key 的重复写入覆盖，退化为删任意一项保证有界。
+		if len(c.items) == 0 {
+			break
+		}
+		for k, old := range c.items {
+			c.bytes -= len(old.body)
+			delete(c.items, k)
+			break
+		}
+	}
+	c.ring[c.cursor%staticGzipCacheMaxEntries] = key
+	c.cursor++
+	c.items[key] = entry
+	c.bytes += len(entry.body)
+}
+
 // StaticAssets 为内嵌前端加 gzip（仅 GET、无 Range 且客户端接受）与 Cache-Control：
 // 带内容哈希的 /assets/ 缓存一年，SPA 外壳与 favicon 名字不变而内容可能变，需重新验证。
 func StaticAssets(next http.Handler) http.Handler {
+	cache := &staticGzipCache{}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isHashedAsset(r.URL.Path) {
 			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
@@ -43,10 +118,26 @@ func StaticAssets(next http.Handler) http.Handler {
 			// 内嵌文件没有验证器可用，纯 "no-cache" 会导致每次导航都全量重新下载
 			w.Header().Set("Cache-Control", "no-cache, max-age=60")
 		}
+		// 响应内容取决于 Accept-Encoding；identity 响应也必须声明，否则共享缓存
+		// 可能把未压缩版本提供给支持 gzip 的客户端（反之亦然）。
+		w.Header().Add("Vary", "Accept-Encoding")
 
 		if r.Method != http.MethodGet || r.Header.Get("Range") != "" ||
 			!acceptsGzip(r.Header.Get("Accept-Encoding")) || !compressiblePath(r.URL.Path) {
 			next.ServeHTTP(w, r)
+			return
+		}
+
+		if cached := cache.get(r.URL.Path); cached != nil {
+			h := w.Header()
+			h.Set("Content-Encoding", "gzip")
+			if cached.contentType != "" {
+				h.Set("Content-Type", cached.contentType)
+			}
+			h.Del("Accept-Ranges")
+			h.Set("Content-Length", strconv.Itoa(len(cached.body)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(cached.body)
 			return
 		}
 
@@ -67,12 +158,23 @@ func StaticAssets(next http.Handler) http.Handler {
 			gzipWriterPool.Put(gz)
 		}()
 
-		gw := &gzipResponseWriter{ResponseWriter: w, gz: gz}
+		capture := &bytes.Buffer{}
+		gw := &gzipResponseWriter{
+			ResponseWriter: w,
+			gz:             gz,
+			capture:        capture,
+		}
 		next.ServeHTTP(gw, r)
 		// 仅当 handler 真正开始响应（写过状态码）时才关闭 gzip：
 		// 否则 Close 会把空 gzip 流的字节写进一个没有 Content-Encoding 的空响应。
 		if gw.headerSet {
 			_ = gz.Close()
+			if gw.statusCode == http.StatusOK {
+				cache.put(r.URL.Path, &cachedGzipAsset{
+					body:        capture.Bytes(),
+					contentType: gw.contentType,
+				})
+			}
 		}
 	})
 }
@@ -115,18 +217,25 @@ func acceptsGzip(header string) bool {
 // （压缩后 Content-Length / Accept-Ranges 不再成立）。
 type gzipResponseWriter struct {
 	http.ResponseWriter
-	gz        *gzip.Writer
-	headerSet bool
+	gz          *gzip.Writer
+	headerSet   bool
+	statusCode  int
+	contentType string
+	capture     *bytes.Buffer
 }
 
 func (w *gzipResponseWriter) WriteHeader(code int) {
 	if !w.headerSet {
 		w.headerSet = true
+		w.statusCode = code
+		w.contentType = w.Header().Get("Content-Type")
 		h := w.Header()
 		h.Del("Content-Length")
 		h.Del("Accept-Ranges")
 		h.Set("Content-Encoding", "gzip")
-		h.Add("Vary", "Accept-Encoding")
+		if w.capture != nil {
+			w.gz.Reset(io.MultiWriter(w.ResponseWriter, w.capture))
+		}
 	}
 	w.ResponseWriter.WriteHeader(code)
 }

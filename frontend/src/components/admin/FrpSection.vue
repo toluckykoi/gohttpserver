@@ -185,7 +185,7 @@ const form = reactive({
   localIP: '127.0.0.1',
   localPort: 8000,
   remotePort: 30000,
-  proxyProtocolVersion: '',
+  proxyProtocolVersion: 'v2',
 })
 
 // 服务端的 auth token 只写不回显：把掩码值回填会以 "********" 覆盖真实 token。留空表示保持原值。

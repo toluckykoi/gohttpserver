@@ -42,6 +42,11 @@ func SecurityHeaders(csp string) func(http.Handler) http.Handler {
 			h.Set("X-Frame-Options", "DENY")
 			h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
 			h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+			// 管理/会话 API 的响应与当前用户绑定，禁止浏览器与共享代理缓存，
+			// 避免登出后通过后退/共享缓存读回上一会话的数据。
+			if isSensitiveAPI(r.URL.Path) {
+				h.Set("Cache-Control", "no-store")
+			}
 			// 仅当本进程直接提供 TLS 时下发 HSTS；若由代理终止 TLS，则由代理设置
 			if r.TLS != nil {
 				h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
@@ -49,6 +54,11 @@ func SecurityHeaders(csp string) func(http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// isSensitiveAPI 判断路径是否属于管理/会话/更新等个性化 API（兼容 --prefix 部署）。
+func isSensitiveAPI(p string) bool {
+	return strings.Contains(p, "/-/api/") || p == "/-/user" || strings.HasSuffix(p, "/-/user")
 }
 
 // cspNonce 生成 128 位随机 nonce。

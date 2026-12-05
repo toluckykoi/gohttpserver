@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 
 	dkignore "github.com/codeskyblue/dockerignore"
 	"golang.org/x/text/encoding/simplifiedchinese"
@@ -42,6 +43,7 @@ func checkZipBomb(f *zip.File) error {
 
 type Zip struct {
 	*zip.Writer
+	buf []byte
 }
 
 func sanitizedName(filename string) string {
@@ -142,7 +144,10 @@ func (z *Zip) AddWithInfo(relpath, abspath string, info os.FileInfo) error {
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(writer, rdc)
+	if z.buf == nil {
+		z.buf = make([]byte, zipBufSize)
+	}
+	_, err = io.CopyBuffer(writer, rdc, z.buf)
 	return err
 }
 
@@ -163,7 +168,7 @@ func CompressToZip(w http.ResponseWriter, rootDir string) {
 }
 
 // CompressToZipFiltered 与 CompressToZip 相同，但可选 filter（nil 时仅排除 .ghs.yml）；
-// filter 对目录返回 false 只跳过目录条目本身，其下文件仍逐个过滤。
+// filter 对目录返回 false 会跳过整棵子树，避免隐藏目录下的文件被递归打包。
 func CompressToZipFiltered(w http.ResponseWriter, rootDir string, filter func(path string, fi os.FileInfo) bool) {
 	rootDir = filepath.Clean(rootDir)
 	zipFileName := filepath.Base(rootDir) + ".zip"
@@ -183,9 +188,16 @@ func CompressToZipFiltered(w http.ResponseWriter, rootDir string, filter func(pa
 			return nil
 		}
 		if accessConfAliases(info.Name()) {
+			if info.IsDir() {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		if filter != nil && !filter(path, info) {
+			// 目录被拒绝时必须跳过整棵子树，否则其子文件会绕过父目录的隐藏规则。
+			if info.IsDir() {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		zipPath := path[len(rootDir):]
@@ -339,8 +351,12 @@ func accessConfAliases(base string) bool {
 	if strings.EqualFold(base, ".ghs.yml") || strings.EqualFold(base, ".ghs.yaml") {
 		return true
 	}
-	upper := strings.ToUpper(base)
 	// 8.3 短名模式：<≤7 位前缀>~<数字>.<扩展名>；.ghs.yml 的短名形如 GHS~1.YML。
+	// 先确认原串含 '~'，避免为普通归档条目分配大写副本；长度/索引以折叠后为准。
+	if strings.IndexByte(base, '~') < 0 {
+		return false
+	}
+	upper := strings.ToUpper(base)
 	idx := strings.IndexByte(upper, '~')
 	if idx <= 0 || idx > 7 {
 		return false
@@ -413,7 +429,7 @@ func extractZipEntry(ctx context.Context, f *zip.File, dest string, idx, total i
 	}
 
 	if f.FileInfo().IsDir() {
-		if err := os.MkdirAll(fpath, os.ModePerm); err != nil {
+		if err := os.MkdirAll(fpath, 0o755); err != nil {
 			return err
 		}
 		if hasSymlinkComponent(dest, fpath) {
@@ -422,7 +438,7 @@ func extractZipEntry(ctx context.Context, f *zip.File, dest string, idx, total i
 		return nil
 	}
 
-	if err := os.MkdirAll(filepath.Dir(fpath), os.ModePerm); err != nil {
+	if err := os.MkdirAll(filepath.Dir(fpath), 0o755); err != nil {
 		return err
 	}
 	if hasSymlinkComponent(dest, fpath) {
@@ -487,6 +503,15 @@ func hasSymlinkComponent(dest, path string) bool {
 // errQuotaExceeded 在累计写出量超出剩余配额时由 limitedCopy 返回。
 var errQuotaExceeded = errors.New("unzip output exceeds cumulative limit")
 
+// unzipCopyBufPool 复用解压条目写入缓冲：批量解压数千个文件时，每个条目都新分配
+// 32 KiB 会制造大量短命对象与 GC 压力。
+var unzipCopyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, zipBufSize)
+		return &buf
+	},
+}
+
 // limitedCopy 把 src 拷到 dst，最多写出 *remaining 字节并从中扣减实际写出量。
 func limitedCopy(dst io.Writer, src io.Reader, remaining *int64) (int64, error) {
 	return limitedCopyContext(context.Background(), dst, src, remaining)
@@ -499,7 +524,9 @@ func limitedCopyContext(ctx context.Context, dst io.Writer, src io.Reader, remai
 		return io.Copy(dst, src)
 	}
 	var total int64
-	buf := make([]byte, 32*1024)
+	bufPtr := unzipCopyBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	defer unzipCopyBufPool.Put(bufPtr)
 	for {
 		if err := ctx.Err(); err != nil {
 			return total, err

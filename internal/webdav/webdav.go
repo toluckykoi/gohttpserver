@@ -181,29 +181,30 @@ func (s *WebdavServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "WebDAV authentication required", http.StatusUnauthorized)
 		return
 	}
-	if !s.verifyLimiter.allow(util.GetClientIP(r)) {
-		log.Printf("webdav: rate limited for IP %s", util.SanitizeLogInput(util.GetClientIP(r)))
+	clientIP := util.GetClientIP(r)
+	if !s.verifyLimiter.allow(clientIP) {
+		log.Printf("webdav: rate limited for IP %s", util.SanitizeLogInput(clientIP))
 		writeBasicChallenge(w)
 		http.Error(w, "WebDAV authentication required", http.StatusUnauthorized)
 		return
 	}
 	acc, ok := s.accounts.VerifyWebdav(user, pass)
 	if !ok {
-		s.verifyLimiter.fail(util.GetClientIP(r))
+		s.verifyLimiter.fail(clientIP)
 		log.Printf("webdav: auth failed for user=%q from %s (%s %s)",
-			util.SanitizeLogInput(user), util.GetClientIP(r), r.Method, util.SanitizeLogInput(r.URL.Path))
+			util.SanitizeLogInput(user), clientIP, r.Method, util.SanitizeLogInput(r.URL.Path))
 		writeBasicChallenge(w)
 		http.Error(w, "WebDAV authentication required", http.StatusUnauthorized)
 		return
 	}
-	s.verifyLimiter.reset(util.GetClientIP(r))
+	s.verifyLimiter.reset(clientIP)
 
 	// 只记录写操作：只读方法在浏览时高频触发，会刷爆日志。
 	switch r.Method {
 	case "PUT", "DELETE", "MKCOL", "MOVE", "COPY", "PROPPATCH":
 		log.Printf("webdav: %s %s by user=%q (remark=%q) from %s",
 			r.Method, util.SanitizeLogInput(r.URL.Path),
-			util.SanitizeLogInput(acc.Username), util.SanitizeLogInput(acc.Remark), util.GetClientIP(r))
+			util.SanitizeLogInput(acc.Username), util.SanitizeLogInput(acc.Remark), clientIP)
 	}
 
 	// 每账号 chroot：把文件操作限制在账号的 root_path 内。

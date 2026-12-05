@@ -232,6 +232,7 @@ findstr /i /c:"--upload" "!HelpOutput!" >nul && set "SupportedFlags=!SupportedFl
 findstr /i /c:"--delete" "!HelpOutput!" >nul && set "SupportedFlags=!SupportedFlags! delete"
 findstr /i /c:"--edit" "!HelpOutput!" >nul && set "SupportedFlags=!SupportedFlags! edit"
 findstr /i /c:"--login" "!HelpOutput!" >nul && set "SupportedFlags=!SupportedFlags! login"
+findstr /i /c:"--db" "!HelpOutput!" >nul && set "SupportedFlags=!SupportedFlags! db"
 del "!HelpOutput!" >nul 2>&1
 exit /b 0
 
@@ -259,6 +260,12 @@ exit /b 0
 :NewLauncher
 REM Build args with relative path for launcher
 set "LauncherArgs=--port !ListenPort! --root data"
+echo !SupportedFlags! | findstr /i "db" >nul
+if not errorlevel 1 (
+    set "LauncherArgs=!LauncherArgs! --db "!InstallDir!\gohttpserver.db""
+) else (
+    call :WriteWarn "Not support --db; database will be placed in the working directory"
+)
 if "!EnableUpload!"=="true" set "LauncherArgs=!LauncherArgs! --upload"
 if "!EnableDelete!"=="true" set "LauncherArgs=!LauncherArgs! --delete"
 if "!EnableEdit!"=="true" set "LauncherArgs=!LauncherArgs! --edit"
@@ -279,15 +286,17 @@ echo     powershell -Command "Start-Process -FilePath '%%~f0' -Verb RunAs"
 echo     exit /b
 echo ^)
 echo.
+echo :run
 echo gohttpserver.exe !LauncherArgs! ^>^> "%%~dp0gohttpserver.log" 2^>^&1
-echo pause
+echo ping -n 6 127.0.0.1 ^>nul 2^>^&1
+echo goto run
 ) > "!LauncherPath!"
 call :WriteSuccess "Launcher script created"
 exit /b 0
 
 :RegisterGohttpTask
 call :WriteStep "Creating scheduled task..."
-schtasks /Create /TN "%ServiceName%" /TR "\"!LauncherPath!\"" /SC ONSTART /RU SYSTEM /RL HIGHEST /F >nul 2>&1
+schtasks /Create /TN "%ServiceName%" /TR "\"!LauncherPath!\"" /SC ONSTART /DELAY 0001:00 /RU SYSTEM /RL HIGHEST /F >nul 2>&1
 if errorlevel 1 (
     call :WriteErr "Failed to create task"
     exit /b 1

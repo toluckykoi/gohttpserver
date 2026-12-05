@@ -75,6 +75,7 @@ Command line flags take precedence over `--conf` YAML config; repeatable flags c
 | `--login` | off | Username/password login, auto-enables upload/delete/edit, default `admin`/`admin` |
 | `--db` | `./gohttpserver.db` | SQLite path (requires `--login`) |
 | `--session-ttl` | `12h` | Session TTL; `0` = browser-session cookie |
+| `--network-wait-timeout` | `60s` | Wait this long at startup for a usable network interface before listening/starting FRP; `0` disables |
 | `--log-level` | `info` | `debug`/`info`/`warn`/`error` |
 | `--log-format` | `json` | `json`/`text` |
 

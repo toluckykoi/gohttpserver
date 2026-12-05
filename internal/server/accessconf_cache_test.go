@@ -6,7 +6,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/go-yaml/yaml"
+	"gopkg.in/yaml.v3"
 )
 
 // 锁定缓存解析器必须保持的行为：原实现把每个 .ghs.yml 直接反序列化到已合并的父配置之上，

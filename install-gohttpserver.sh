@@ -541,13 +541,16 @@ create_systemd_service() {
     cat > "$service_file" << EOF
 [Unit]
 Description=GoHTTPServer - HTTP File Server
-After=network.target
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-ExecStart=${BINARY_PATH} ${exec_args}
+ExecStart=${BINARY_PATH} ${exec_args} --db ${DB_FILE}
 WorkingDirectory=${INSTALL_DIR}
 Restart=always
+RestartSec=5
 User=root
 
 [Install]

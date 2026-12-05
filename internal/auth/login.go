@@ -585,6 +585,8 @@ func loginWantsJSON(r *http.Request) bool {
 // LoginAuthMiddleware 在启用 --login 时对所有请求做会话校验。
 func LoginAuthMiddleware(prefix string, state *LoginState, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 同一请求内的会话校验与后续管理/文件处理器共享一次解码结果。
+		r = WithSessionCache(r)
 		checkPath := strings.TrimPrefix(r.URL.Path, prefix)
 		if isLoginWhitelisted(checkPath) {
 			next.ServeHTTP(w, r)
@@ -614,7 +616,7 @@ func LoginAuthMiddleware(prefix string, state *LoginState, next http.Handler) ht
 
 // UserFromLoginSession 从会话 cookie 中取出 *LoginUser；未认证或伪造请求返回 nil。
 func UserFromLoginSession(r *http.Request) *LoginUser {
-	session, _ := Store.Get(r, DefaultSessionName)
+	session, _ := requestSession(r)
 	val := session.Values["user"]
 	if val == nil {
 		return nil

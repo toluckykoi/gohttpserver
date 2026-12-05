@@ -16,9 +16,14 @@ import (
 // maxPlistSize 限制从 IPA 读取的 Info.plist 大小，防伪造体积触发大额分配。
 const maxPlistSize = 16 * 1024 * 1024 // 16 MiB
 
+// 归档条目匹配正则在包级编译一次；解析每个 IPA 都重复 MustCompile 会浪费 CPU 与内存。
+var (
+	ipaIconPattern      = regexp.MustCompile(`(?i)^Payload/[^/]*/icon\.png$`)
+	ipaInfoPlistPattern = regexp.MustCompile(`^Payload/[^/]*/Info\.plist$`)
+)
+
 // ParseIpaIcon 返回 IPA 中 Payload/*/icon.png 的字节内容。
 func ParseIpaIcon(path string) (data []byte, err error) {
-	iconPattern := regexp.MustCompile(`(?i)^Payload/[^/]*/icon\.png$`)
 	r, err := zip.OpenReader(path)
 	if err != nil {
 		return
@@ -27,7 +32,7 @@ func ParseIpaIcon(path string) (data []byte, err error) {
 
 	var zfile *zip.File
 	for _, file := range r.File {
-		if iconPattern.MatchString(file.Name) {
+		if ipaIconPattern.MatchString(file.Name) {
 			zfile = file
 			break
 		}
@@ -46,7 +51,6 @@ func ParseIpaIcon(path string) (data []byte, err error) {
 
 // ParseIPA 解析 IPA 中的 Payload/*/Info.plist。
 func ParseIPA(path string) (plinfo *PlistBundle, err error) {
-	plistre := regexp.MustCompile(`^Payload/[^/]*/Info\.plist$`)
 	r, err := zip.OpenReader(path)
 	if err != nil {
 		return
@@ -55,7 +59,7 @@ func ParseIPA(path string) (plinfo *PlistBundle, err error) {
 
 	var plfile *zip.File
 	for _, file := range r.File {
-		if plistre.MatchString(file.Name) {
+		if ipaInfoPlistPattern.MatchString(file.Name) {
 			plfile = file
 			break
 		}

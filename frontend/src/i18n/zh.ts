@@ -435,7 +435,7 @@ export default {
     localServiceTitle: '本地服务（自动检测，可编辑）',
     publicAddress: '公网访问地址：',
     registeredProxyHint: '在 FRP 服务器上实际注册的名称：{name}（追加 3 位随机后缀）',
-    proxyProtocolHint: '启用 Proxy Protocol 以通过 FRP 传递真实客户端 IP。仅当 FRP 服务器支持时才有效。',
+    proxyProtocolHint: '建议启用 v2：FRP 会把真实客户端 IP 传给本服务，登录限流、访问日志和 localhost-only 接口判断才可靠。',
     tokenKeepPlaceholder: '已配置令牌 — 留空保持不变，或输入新令牌',
     tokenPlaceholder: 'FRP 服务器认证令牌',
     serverAddressRequired: '请输入服务器地址',

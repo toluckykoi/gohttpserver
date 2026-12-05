@@ -40,29 +40,46 @@ func GetLocalIP() string {
 
 // IsLANAddress 判断 ip 是否属于管理面板视为可分享的局域网段（仅 10/8 与 192.168/16）。
 func IsLANAddress(ip net.IP) bool {
-	for _, cidr := range []string{"10.0.0.0/8", "192.168.0.0/16"} {
-		if _, network, err := net.ParseCIDR(cidr); err == nil && network.Contains(ip) {
+	for _, network := range lanNets {
+		if network.Contains(ip) {
 			return true
 		}
 	}
 	return false
 }
 
-// privateNets 内网网段列表，init 阶段解析一次。
-var privateNets = func() []*net.IPNet {
-	cidrs := []string{
-		"10.0.0.0/8",
-		"172.16.0.0/12",
-		"192.168.0.0/16",
-		"127.0.0.0/8",
-		"169.254.0.0/16",
-		"100.64.0.0/10",
-		"::1/128",
-		"fc00::/7",
-		"fe80::/10",
+// IsLocalIP 判断 ip 是否属于本机：回环地址或任一本地接口地址。用于判断
+// PROXY protocol 头是否来自本机 FRP/反向代理，而不是同网段的任意主机。
+func IsLocalIP(ip net.IP) bool {
+	if ip == nil {
+		return false
 	}
-	nets := make([]*net.IPNet, 0, len(cidrs))
-	for _, c := range cidrs {
+	if ip.IsLoopback() {
+		return true
+	}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+	for _, addr := range addrs {
+		var local net.IP
+		switch a := addr.(type) {
+		case *net.IPNet:
+			local = a.IP
+		case *net.IPAddr:
+			local = a.IP
+		}
+		if local != nil && local.Equal(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// lanNets 是可分享 LAN 网段，init 阶段解析一次，避免每次调用重复 ParseCIDR。
+var lanNets = func() []*net.IPNet {
+	nets := make([]*net.IPNet, 0, 2)
+	for _, c := range []string{"10.0.0.0/8", "192.168.0.0/16"} {
 		if _, n, err := net.ParseCIDR(c); err == nil {
 			nets = append(nets, n)
 		}
@@ -75,12 +92,13 @@ func IsPrivateIP(ip net.IP) bool {
 	if ip == nil {
 		return false
 	}
-	for _, n := range privateNets {
-		if n.Contains(ip) {
-			return true
-		}
+	// 标准库已覆盖 127/8、::1、RFC1918、fc00::/7 与 169.254/16、fe80::/10；
+	// 只剩 CGNAT 100.64.0.0/10 需额外判断，避免逐段 Contains 扫描。
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() {
+		return true
 	}
-	return false
+	ip4 := ip.To4()
+	return ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127
 }
 
 // AccessTypeOf 为访问日志分类客户端地址：私网/loopback 为 "LOCAL"，公网地址

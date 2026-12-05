@@ -13,6 +13,7 @@ import (
 // 因此 main() 默认拒绝公网绑定，除非显式 --allow-public-oauth2。
 func Oauth2ProxyMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r = WithSessionCache(r)
 		email := r.Header.Get("X-Auth-Request-Email")
 		if email != "" {
 			fullNameMap, _ := url.ParseQuery(r.Header.Get("X-Auth-Request-Fullname"))
@@ -26,7 +27,7 @@ func Oauth2ProxyMiddleware(next http.Handler) http.Handler {
 				Name:     fullName,
 				NickName: r.Header.Get("X-Auth-Request-User"),
 			}
-			session, err := Store.Get(r, DefaultSessionName)
+			session, err := requestSession(r)
 			if err == nil {
 				session.Values["user"] = user
 				_ = session.Save(r, w) // 尽力而为；身份会在下一次请求重新解析

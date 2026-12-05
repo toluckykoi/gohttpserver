@@ -892,8 +892,12 @@ func isAccessConfNameWindows(base string) bool {
 	if strings.EqualFold(base, ".ghs.yml") {
 		return true
 	}
-	upper := strings.ToUpper(base)
 	// 8.3 短名模式：<前缀>~<数字>.<3 位扩展名>；.ghs.yml 的短名形如 GHS~1.YML。
+	// 先确认原串含 '~'，避免为每个普通文件名分配大写副本；长度/索引以折叠后为准。
+	if strings.IndexByte(base, '~') < 0 {
+		return false
+	}
+	upper := strings.ToUpper(base)
 	idx := strings.IndexByte(upper, '~')
 	if idx <= 0 || idx > 7 {
 		return false

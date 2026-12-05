@@ -1,6 +1,6 @@
 module github.com/codeskyblue/gohttpserver
 
-go 1.26.0
+go 1.26.11
 
 require (
 	github.com/alecthomas/kingpin v2.2.6+incompatible
@@ -8,21 +8,22 @@ require (
 	github.com/codeskyblue/openid-go v0.0.0-20160923065855-0d30842b2fb4
 	github.com/fatedier/frp v0.70.1
 	github.com/fork2fix/go-plist v0.0.0-20181126021357-36960be5e636
-	github.com/go-yaml/yaml v2.1.0+incompatible
 	github.com/goji/httpauth v0.0.0-20160601135302-2da839ab0f4d
 	github.com/gorilla/handlers v1.5.2
 	github.com/gorilla/mux v1.8.1
 	github.com/gorilla/securecookie v1.1.2
 	github.com/gorilla/sessions v1.4.0
 	github.com/pires/go-proxyproto v0.7.0
-	golang.org/x/crypto v0.54.0
-	golang.org/x/net v0.56.0
-	golang.org/x/sync v0.22.0
-	golang.org/x/text v0.40.0
+	golang.org/x/crypto v0.57.0
+	golang.org/x/net v0.60.0
+	golang.org/x/sync v0.23.0
+	golang.org/x/text v0.42.0
 	modernc.org/sqlite v1.54.0
 )
 
 require golang.org/x/mod v0.42.0
+
+require gopkg.in/yaml.v3 v3.0.1
 
 require (
 	github.com/Azure/go-ntlmssp v0.1.0 // indirect
@@ -59,7 +60,7 @@ require (
 	github.com/vishvananda/netns v0.0.4 // indirect
 	github.com/xtaci/kcp-go/v5 v5.6.13 // indirect
 	golang.org/x/oauth2 v0.36.0 // indirect
-	golang.org/x/sys v0.47.0 // indirect
+	golang.org/x/sys v0.48.0 // indirect
 	golang.org/x/time v0.10.0 // indirect
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
 	golang.zx2c4.com/wireguard v0.0.0-20231211153847-12269c276173 // indirect

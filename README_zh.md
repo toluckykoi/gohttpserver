@@ -75,6 +75,7 @@ gohttpserver -r ./ --port 8000 --login            # 登录（推荐，管理面�
 | `--login` | 关闭 | 用户名密码登录，自动开启上传/删除/编辑，默认 `admin`/`admin` |
 | `--db` | `./gohttpserver.db` | SQLite 路径（需 `--login`） |
 | `--session-ttl` | `12h` | 会话有效期；`0` = 浏览器会话 cookie |
+| `--network-wait-timeout` | `60s` | 启动时最多等待网络就绪的时长（避免开机早于 DHCP/网卡）；`0` 关闭 |
 | `--log-level` | `info` | `debug`/`info`/`warn`/`error` |
 | `--log-format` | `json` | `json`/`text` |
 

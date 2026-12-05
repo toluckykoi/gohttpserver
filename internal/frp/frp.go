@@ -14,6 +14,7 @@ import (
 	"log"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fatedier/frp/client"
@@ -34,6 +35,9 @@ type FRPClient struct {
 	gen        uint64 // 运行代数，用于旧 goroutine defer 判断是否仍为当前轮次
 	db         *sql.DB
 	nameSuffix string // 进程级后缀，用于保证代理名唯一
+	// keyPath 是 FRP token 加密密钥文件路径。默认相对当前工作目录；main 会把它
+	// 固定到数据库同目录，避免服务重启/工作目录变化后生成新密钥导致旧密文失效。
+	keyPath atomic.Value // string
 }
 
 // FRPConfig 保存 FRP 客户端配置。
@@ -51,12 +55,29 @@ type FRPConfig struct {
 
 // NewFRPClient 创建 FRP 客户端管理器。
 func NewFRPClient(db *sql.DB) *FRPClient {
-	return &FRPClient{
+	c := &FRPClient{
 		enabled:    false,
 		running:    false,
 		db:         db,
 		nameSuffix: randomProxySuffix(),
 	}
+	c.keyPath.Store("frp-encryption.key")
+	return c
+}
+
+// SetEncryptionKeyPath 设置 token 加密密钥文件路径；必须在 LoadFromDB/加密前调用。
+func (c *FRPClient) SetEncryptionKeyPath(path string) {
+	if path != "" {
+		c.keyPath.Store(path)
+	}
+}
+
+func (c *FRPClient) encryptionKeyFile() string {
+	path, _ := c.keyPath.Load().(string)
+	if path == "" {
+		return "frp-encryption.key"
+	}
+	return path
 }
 
 // randomProxySuffix 返回 3 位随机后缀，避免共用同一 frps 的多实例代理名冲突。
@@ -86,7 +107,31 @@ func (c *FRPClient) registeredProxyName() string {
 }
 
 func (c *FRPClient) getOrCreateEncryptionKey() ([]byte, error) {
-	keyFile := "frp-encryption.key"
+	keyFile := c.encryptionKeyFile()
+
+	// 旧安装的 key 可能在旧工作目录：自定义 DB 目录启用后，先尝试迁移到新路径，
+	// 否则会用新生成的 key 覆盖/无法解密数据库里的 token 密文。
+	if keyFile != "frp-encryption.key" {
+		if _, err := os.Stat(keyFile); errors.Is(err, fs.ErrNotExist) {
+			legacy, legacyErr := os.ReadFile("frp-encryption.key")
+			switch {
+			case legacyErr == nil && len(legacy) == 32:
+				if err := writeEncryptionKeyFile(keyFile, legacy); err == nil {
+					log.Printf("frp: migrated encryption key to %s", keyFile)
+					return legacy, nil
+				} else if errors.Is(err, fs.ErrExist) {
+					return readCompleteEncryptionKey(keyFile)
+				} else {
+					log.Printf("frp: migrate encryption key to %s failed: %v; using legacy key location", keyFile, err)
+					return legacy, nil
+				}
+			case legacyErr == nil:
+				return nil, fmt.Errorf("encryption key frp-encryption.key is corrupted (want 32 bytes); restore or remove it")
+			case !errors.Is(legacyErr, fs.ErrNotExist):
+				return nil, fmt.Errorf("read legacy encryption key: %w", legacyErr)
+			}
+		}
+	}
 
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
@@ -96,23 +141,31 @@ func (c *FRPClient) getOrCreateEncryptionKey() ([]byte, error) {
 	// 始终用 O_EXCL 抢创建：并发 SaveToDB 若各自生成 key，会有一半密文在重启后
 	// 无法解密。抢输的一方等待胜者写完并回读同一把 key；已存在但长度异常的
 	// key 文件视为损坏并 fail-closed，绝不覆盖——覆盖后旧密文将永久不可解。
-	f, err := os.OpenFile(keyFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
+	if err := writeEncryptionKeyFile(keyFile, key); err != nil {
 		if errors.Is(err, fs.ErrExist) {
 			return readCompleteEncryptionKey(keyFile)
 		}
 		return nil, fmt.Errorf("save encryption key: %w", err)
 	}
+	return key, nil
+}
+
+// writeEncryptionKeyFile 以 O_EXCL 创建并写入完整 key；失败时清理半成品。
+func writeEncryptionKeyFile(path string, key []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
 	if _, err := f.Write(key); err != nil {
 		f.Close()
-		os.Remove(keyFile)
-		return nil, fmt.Errorf("save encryption key: %w", err)
+		os.Remove(path)
+		return err
 	}
 	if err := f.Close(); err != nil {
-		os.Remove(keyFile)
-		return nil, fmt.Errorf("save encryption key: %w", err)
+		os.Remove(path)
+		return err
 	}
-	return key, nil
+	return nil
 }
 
 // readCompleteEncryptionKey 读取已存在的 key 文件。创建者可能刚用 O_EXCL 建好文件
@@ -301,6 +354,30 @@ func (c *FRPClient) UpdateConfig(cfg *FRPConfig) error {
 		return c.Start()
 	}
 	return nil
+}
+
+// AttachConfig 只把配置与启用状态装入内存，不写库、不启动。
+// 数据库来源的配置已经在库中，启动时无需再加密 token 并回写（避免不可解密
+// 密文被再次加密覆盖）；配置文件来源的配置走 Configure 持久化。
+func (c *FRPClient) AttachConfig(cfg *FRPConfig, enabled bool) {
+	if cfg == nil {
+		return
+	}
+	c.Stop()
+
+	c.mu.Lock()
+	c.cfg = cfg
+	c.enabled = enabled
+	c.mu.Unlock()
+}
+
+// Configure 应用并持久化启动配置；调用方可在 HTTP 监听成功后再 Start。
+func (c *FRPClient) Configure(cfg *FRPConfig, enabled bool) error {
+	if cfg == nil {
+		return nil
+	}
+	c.AttachConfig(cfg, enabled)
+	return c.SaveToDB(cfg, enabled)
 }
 
 // SetEnabled 启用或禁用 FRP 客户端。

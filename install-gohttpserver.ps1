@@ -343,6 +343,7 @@ function Get-SupportedFlags {
     if ($helpOutput -match '--delete') { $flags += 'delete' }
     if ($helpOutput -match '--edit')   { $flags += 'edit' }
     if ($helpOutput -match '--login')  { $flags += 'login' }
+    if ($helpOutput -match '--db')     { $flags += 'db' }
     return ,$flags
 }
 
@@ -352,6 +353,11 @@ function Get-ExecArgs {
     Write-Info "支持的参数: $($supported -join ' ')"
 
     $execArgs = "--port $ListenPort --root `"$RootDir`""
+    if ($supported -contains 'db') {
+        $execArgs += " --db `"$DbFile`""
+    } else {
+        Write-Warn '二进制文件不支持 --db 参数，将使用工作目录下的 gohttpserver.db'
+    }
     if ($EnableUpload) {
         if ($supported -contains 'upload') { $execArgs += ' --upload' }
         else { Write-Warn '二进制文件不支持 --upload 参数，已跳过' }
@@ -386,7 +392,10 @@ echo ============================================================
 echo  GoHTTPServer (port: $ListenPort)
 echo  Log: %~dp0gohttpserver.log
 echo ============================================================
+:run
 gohttpserver.exe $ExecArgs >> "%~dp0gohttpserver.log" 2>&1
+ping -n 6 127.0.0.1 >nul 2>&1
+goto run
 "@
     Set-Content -Path $LauncherPath -Value $batContent -Encoding ASCII
     Write-Success "启动脚本已生成: $LauncherPath"
@@ -396,7 +405,7 @@ gohttpserver.exe $ExecArgs >> "%~dp0gohttpserver.log" 2>&1
 function Register-GohttpTask {
     Write-Step '创建计划任务...'
     $out = Invoke-Native { & schtasks /Create /TN $ServiceName /TR "`"$LauncherPath`"" `
-               /SC ONSTART /RU SYSTEM /RL HIGHEST /F 2>&1 | Out-String }
+               /SC ONSTART /DELAY 0001:00 /RU SYSTEM /RL HIGHEST /F 2>&1 | Out-String }
     if ($LASTEXITCODE -ne 0) {
         Write-Err "创建计划任务失败: $out"
         return $false

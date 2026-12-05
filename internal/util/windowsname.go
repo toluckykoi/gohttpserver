@@ -28,6 +28,13 @@ func MatchesSensitiveShortName(name string) bool {
 	if runtime.GOOS != "windows" {
 		return false
 	}
+	// 先做廉价的原串检查再大写：绝大多数文件名不含 '~'，避免为每个目录条目
+	// 分配一份大写副本（目录列表热路径上每个文件都会调用本函数）。
+	// 只检查 '~' 是否存在，长度/位置仍以大小写折叠后的结果为准，避免非 ASCII
+	// 字符折叠后字节长度变化导致的漏判。
+	if strings.IndexByte(name, '~') < 0 {
+		return false
+	}
 	upper := strings.ToUpper(name)
 	// 8.3 短名模式：<≤7 位前缀>~<数字>.<截断扩展名>。
 	idx := strings.IndexByte(upper, '~')

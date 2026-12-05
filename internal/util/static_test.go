@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -154,6 +155,70 @@ func TestStaticAssetsNoGzipBytesForEmptyResponse(t *testing.T) {
 	}
 	if ce := rec.Header().Get("Content-Encoding"); ce != "" {
 		t.Errorf("empty response has Content-Encoding %q", ce)
+	}
+}
+
+// 内嵌资源不可变，第二次请求应直接复用压缩结果，不再调用下游 handler 重新 gzip。
+func TestStaticAssetsGzipCacheReusesCompressedBody(t *testing.T) {
+	payload := []byte(strings.Repeat("console.log('cached');\n", 400))
+	var calls atomic.Int32
+	h := StaticAssets(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/javascript")
+		_, _ = w.Write(payload)
+	}))
+
+	fetch := func() []byte {
+		req := httptest.NewRequest("GET", "/-/frontend/assets/cache-abc123.js", nil)
+		req.Header.Set("Accept-Encoding", "gzip")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if got := rec.Header().Get("Content-Encoding"); got != "gzip" {
+			t.Fatalf("Content-Encoding = %q, want gzip", got)
+		}
+		zr, err := gzip.NewReader(rec.Body)
+		if err != nil {
+			t.Fatalf("body is not valid gzip: %v", err)
+		}
+		defer zr.Close()
+		body, err := io.ReadAll(zr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+
+	if got := fetch(); string(got) != string(payload) {
+		t.Fatalf("first body mismatch: %d bytes", len(got))
+	}
+	if got := fetch(); string(got) != string(payload) {
+		t.Fatalf("cached body mismatch: %d bytes", len(got))
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("downstream handler called %d times, want 1 (second request must hit cache)", got)
+	}
+
+	// 缓存属于 StaticAssets 实例：另一个实例同名路径必须使用自己的内容，不能串扰。
+	otherPayload := []byte("different asset body")
+	other := StaticAssets(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/javascript")
+		_, _ = w.Write(otherPayload)
+	}))
+	req := httptest.NewRequest("GET", "/-/frontend/assets/cache-abc123.js", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	other.ServeHTTP(rec, req)
+	zr, err := gzip.NewReader(rec.Body)
+	if err != nil {
+		t.Fatalf("other body is not valid gzip: %v", err)
+	}
+	defer zr.Close()
+	got, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(otherPayload) {
+		t.Errorf("separate StaticAssets instance shared cached body: got %q", got)
 	}
 }
 

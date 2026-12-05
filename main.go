@@ -25,11 +25,11 @@ import (
 	"time"
 
 	"github.com/alecthomas/kingpin"
-	"github.com/go-yaml/yaml"
 	"github.com/goji/httpauth"
 	"github.com/gorilla/handlers"
 	"github.com/gorilla/mux"
 	proxyproto "github.com/pires/go-proxyproto"
+	"gopkg.in/yaml.v3"
 
 	"github.com/codeskyblue/gohttpserver/internal/admin"
 	"github.com/codeskyblue/gohttpserver/internal/auth"
@@ -68,15 +68,16 @@ type Configure struct {
 		ID     string   `yaml:"id"`     // for oauth2
 		Secret string   `yaml:"secret"` // for oauth2
 	} `yaml:"auth"`
-	DeepPathMaxDepth  int           `yaml:"deep-path-max-depth"`
-	NoIndex           bool          `yaml:"no-index"`
-	CORSOrigins       []string      `yaml:"cors-origins"`
-	AllowPublicOauth2 bool          `yaml:"allow-public-oauth2"`
-	PublicMetrics     bool          `yaml:"public-metrics"`
-	Login             bool          `yaml:"login"`
-	DB                string        `yaml:"db"`
-	SessionTTL        time.Duration `yaml:"session-ttl"`
-	FRP               struct {
+	DeepPathMaxDepth   int           `yaml:"deep-path-max-depth"`
+	NoIndex            bool          `yaml:"no-index"`
+	CORSOrigins        []string      `yaml:"cors-origins"`
+	AllowPublicOauth2  bool          `yaml:"allow-public-oauth2"`
+	PublicMetrics      bool          `yaml:"public-metrics"`
+	Login              bool          `yaml:"login"`
+	DB                 string        `yaml:"db"`
+	SessionTTL         time.Duration `yaml:"session-ttl"`
+	NetworkWaitTimeout time.Duration `yaml:"network-wait-timeout"`
+	FRP                struct {
 		Enabled    bool   `yaml:"enabled"`
 		ServerAddr string `yaml:"serverAddr"`
 		ServerPort int    `yaml:"serverPort"`
@@ -149,6 +150,7 @@ func parseFlags() error {
 	gcfg.Title = "Go HTTP File Server"
 	gcfg.DeepPathMaxDepth = 5
 	gcfg.NoIndex = false
+	gcfg.NetworkWaitTimeout = 60 * time.Second
 
 	kingpin.HelpFlag.Short('h')
 	kingpin.Version(versionMessage())
@@ -179,6 +181,7 @@ func parseFlags() error {
 	kingpin.Flag("login", "enable username/password login gate (independent of --auth-type). When enabled, upload/delete/edit are automatically enabled too. Default credentials: admin/admin.").BoolVar(&gcfg.Login)
 	kingpin.Flag("db", "path to the SQLite database file (default: ./gohttpserver.db in the working directory). Only used when --login is enabled.").StringVar(&gcfg.DB)
 	kingpin.Flag("session-ttl", "how long a logged-in session stays valid before requiring re-login (default 12h). Set to 0 for browser-session cookies (expire when the browser closes).").Default("12h").DurationVar(&gcfg.SessionTTL)
+	kingpin.Flag("network-wait-timeout", "wait up to this long at startup for a usable network interface before listening/starting FRP (0 disables, default 60s)").DurationVar(&gcfg.NetworkWaitTimeout)
 	kingpin.Flag("log-level", "log level (debug, info, warn, error)").Default("info").StringVar(&gcfg.LogLevel)
 	kingpin.Flag("log-format", "log output format (json, text)").Default("json").StringVar(&gcfg.LogFormat)
 
@@ -279,6 +282,19 @@ func main() {
 		Level:  util.LogLevel(gcfg.LogLevel),
 		Format: util.LogFormat(gcfg.LogFormat),
 	})
+	// 开机自启时网卡/DHCP 往往晚于进程启动；先等待拿到可用单播地址，避免
+	// 在只有 APIPA/链路本地地址时启动 FRP 与监听，也让 GetLocalIP 得到真实地址。
+	if gcfg.NetworkWaitTimeout > 0 && !util.NetworkReady() {
+		start := time.Now()
+		slog.Info("waiting for network to become ready",
+			slog.String("timeout", gcfg.NetworkWaitTimeout.String()))
+		if util.WaitForNetwork(gcfg.NetworkWaitTimeout) {
+			slog.Info("network is ready", slog.String("waited", time.Since(start).String()))
+		} else {
+			slog.Warn("network wait timed out; continuing startup (FRP will keep retrying)",
+				slog.String("waited", time.Since(start).String()))
+		}
+	}
 
 	// --login 隐含开启上传/删除/编辑，`--login --no-upload` 仍可写；只读服务请用其它 auth-type。
 	if gcfg.Login {
@@ -417,6 +433,9 @@ func main() {
 	if dbPath == "" {
 		dbPath = "gohttpserver.db"
 	}
+	if absDB, absErr := filepath.Abs(dbPath); absErr == nil {
+		dbPath = absDB
+	}
 	// 自定义 --db 文件名不在内置保护名单内，若落在对外服务的 root 下可被一次 GET 拿走；
 	// 注册进 server/zipx/webdav 名单后与默认 DB 受同样的名字变体拦截。
 	if gcfg.DB != "" {
@@ -430,8 +449,23 @@ func main() {
 		slog.Error("open database failed", util.ErrorAttr(err), slog.String("path", dbPath))
 		os.Exit(1)
 	}
+	slog.Info("database opened", slog.String("path", dbPath))
+	// 自定义 --db 文件名可能是任意扩展名，通用 8.3 判定无法覆盖；Windows 上把
+	// 实际生成的短名也加入保护名单，防止经 GOHTTP~1.BIN 一类别名读取凭据库。
+	if gcfg.DB != "" && runtime.GOOS == "windows" {
+		for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+			if short := util.WindowsShortPathName(p); short != "" {
+				base := filepath.Base(short)
+				server.RegisterServerStateName(base)
+				zipx.RegisterServerStateName(base)
+				webdav.RegisterServerStateName(base)
+			}
+		}
+	}
 
 	frpClient := frp.NewFRPClient(db)
+	// 密钥与数据库同目录：服务重启/工作目录变化时不会生成新密钥导致历史密文无法解密。
+	frpClient.SetEncryptionKeyPath(filepath.Join(filepath.Dir(dbPath), "frp-encryption.key"))
 
 	dbFRPCfg, dbFRPEnabled, err := frpClient.LoadFromDB()
 	if err != nil {
@@ -453,8 +487,10 @@ func main() {
 
 	var frpCfg *frp.FRPConfig
 	var frpEnabled bool
+	frpFromFile := false
 
 	if gcfg.FRP.Enabled || gcfg.FRP.ServerAddr != "" {
+		frpFromFile = true
 		frpCfg = &frp.FRPConfig{
 			ServerAddr: gcfg.FRP.ServerAddr,
 			ServerPort: gcfg.FRP.ServerPort,
@@ -487,13 +523,23 @@ func main() {
 	}
 
 	if frpCfg != nil {
-		if err := frpClient.UpdateConfig(frpCfg); err != nil {
-			slog.Error("FRP config error", util.ErrorAttr(err))
-		}
-		if frpEnabled {
-			if err := frpClient.SetEnabled(true); err != nil {
-				slog.Error("FRP start error", util.ErrorAttr(err))
+		// 先只应用并持久化配置/启用状态；真正 Start 放到 HTTP 监听成功之后。
+		if frpFromFile {
+			if err := frpClient.Configure(frpCfg, frpEnabled); err != nil {
+				slog.Error("FRP config error", util.ErrorAttr(err))
+				frpClient.AttachConfig(frpCfg, frpEnabled)
 			}
+		} else {
+			frpClient.AttachConfig(frpCfg, frpEnabled)
+		}
+		slog.Info("FRP configuration loaded",
+			slog.Bool("enabled", frpEnabled),
+			slog.String("server", fmt.Sprintf("%s:%d", frpCfg.ServerAddr, frpCfg.ServerPort)),
+			slog.Int("remote_port", frpCfg.RemotePort))
+		if frpEnabled && frpCfg.ProxyProtocolVersion == "" {
+			slog.Warn("FRP Proxy Protocol is disabled: tunneled requests will use the local proxy address, " +
+				"so real client IPs, login/WebDAV rate limits and localhost-only endpoint checks are degraded; " +
+				"enable Proxy Protocol v2 in the admin panel")
 		}
 	}
 
@@ -524,6 +570,9 @@ func main() {
 		}
 
 		webdavSrv := webdav.NewWebdavServer(gcfg.Root, webdavState, usageStateObj)
+		slog.Info("WebDAV routes registered",
+			slog.Bool("enabled", webdavState.IsEnabled()),
+			slog.Int("accounts", len(webdavState.List())))
 		// mux 的子路由只做同步匹配、不改写 r.URL.Path；--prefix 部署时 WebDAV 内部
 		// 硬编码的 "/dav/" 判断与 x/net/webdav 的 Prefix 都必须看到去掉 prefix 的路径。
 		var webdavHandler http.Handler = webdavSrv
@@ -714,15 +763,15 @@ func main() {
 	}
 
 	// proxyproto 包装 listener 支持 PROXY protocol，使 FRP 开启时能传入真实客户端 IP；
-	// SECURITY: 只信任 loopback 来源的 PROXY 头。同网段任意主机都能连到本机地址，
-	// 若信任私网来源，它们可伪造 127.0.0.1 绕过 localhost-only 接口与来源 IP 限流。
-	// FRP client 在本机连入（loopback），真实 IP 传递仍然有效；公网连接按普通连接处理。
+	// SECURITY: 只信任“本机接口地址”来源的 PROXY 头（回环或本机 LAN IP）。
+	// 同网段其他主机不能伪造来源，因此不能借 PROXY 头冒充 127.0.0.1 绕过
+	// localhost-only 接口或来源 IP 限流；本机 FRP 走 LAN/loopback 都能传真实 IP。
 	proxyLn := &proxyproto.Listener{
 		Listener: ln,
 		Policy: func(upstream net.Addr) (proxyproto.Policy, error) {
 			host, _, _ := net.SplitHostPort(upstream.String())
 			ip := net.ParseIP(host)
-			if ip != nil && ip.IsLoopback() {
+			if util.IsLocalIP(ip) {
 				return proxyproto.USE, nil
 			}
 			return proxyproto.IGNORE, nil
@@ -733,13 +782,27 @@ func main() {
 	// 后台 goroutine 中 Serve，主 goroutine 等 Serve 致命错误或终止信号；Shutdown 会关闭 listener，无需另调 Close。
 	serveErr := make(chan error, 1)
 	if gcfg.Key != "" && gcfg.Cert != "" {
-		tlsConfig := &tls.Config{
+		// 必须使用 ServeTLS 而非手搓 tls.NewListener + Serve：后者既不会加载证书，
+		// 也不会配置 HTTP/2。ServeTLS 会完成证书加载、TLS 握手与 h2 协商，
+		// 对大量前端静态资源与多路并发请求可显著减少连接与队头阻塞。
+		srv.TLSConfig = &tls.Config{
 			MinVersion: tls.VersionTLS12,
 		}
-		tlsLn := tls.NewListener(proxyLn, tlsConfig)
-		go func() { serveErr <- srv.Serve(tlsLn) }()
+		go func() { serveErr <- srv.ServeTLS(proxyLn, gcfg.Cert, gcfg.Key) }()
 	} else {
 		go func() { serveErr <- srv.Serve(proxyLn) }()
+	}
+
+	// 本地 HTTP 服务已在监听（内核开始接收连接）后再启动 FRP 隧道，避免隧道
+	// 先于目标服务就绪；此时网络等待/地址探测也已完成。
+	if frpCfg != nil && frpEnabled {
+		if err := frpClient.Start(); err != nil {
+			slog.Error("FRP start error", util.ErrorAttr(err))
+		} else {
+			slog.Info("FRP tunnel started",
+				slog.String("server", fmt.Sprintf("%s:%d", frpCfg.ServerAddr, frpCfg.ServerPort)),
+				slog.Int("remote_port", frpCfg.RemotePort))
+		}
 	}
 
 	// 优雅退出：HTTP 服务停止后才执行 cleanup（LIFO），保证在途请求全程持有可用 DB 句柄。
@@ -747,6 +810,11 @@ func main() {
 	shutdownMgr.RegisterCleanup(func() error {
 		slog.Info("closing database")
 		return db.Close()
+	})
+	// 先于 DB 关闭停止 FRP，避免隧道继续把请求转发到正在退出的本地服务。
+	shutdownMgr.RegisterCleanup(func() error {
+		frpClient.Stop()
+		return nil
 	})
 	if updSvc != nil {
 		// cleanup 按 LIFO 执行：更新循环先于 DB 关闭被取消。

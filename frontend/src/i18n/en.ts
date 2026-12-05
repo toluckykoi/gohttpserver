@@ -435,7 +435,7 @@ export default {
     localServiceTitle: 'Local Service (Auto-detected, editable)',
     publicAddress: 'Public Access Address:',
     registeredProxyHint: 'Actual name registered on the FRP server: {name} (a 3-char random suffix is appended)',
-    proxyProtocolHint: 'Enable Proxy Protocol to pass the real client IP through FRP. Only works if the FRP server supports it.',
+    proxyProtocolHint: 'Recommended: enable v2 so FRP passes the real client IP. This is required for accurate rate limiting, access logs, and localhost-only endpoint checks.',
     tokenKeepPlaceholder: 'Token configured — leave blank to keep, or enter a new one',
     tokenPlaceholder: 'FRP server authentication token',
     serverAddressRequired: 'Please enter server address',
