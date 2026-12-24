@@ -2,6 +2,11 @@
 
 本文件记录 gohttpserver 各版本的发布说明。GitHub Actions 在打 tag 发版时会自动读取对应版本段落作为 Release 说明。
 
+## [v1.6.1] - 2026-12-24
+
+### 修复
+- 内置更新服务器地址切换为 HTTPS：原明文 `http://` 地址（端口 50003，旧地址已不可达）改为 `https://update.toluckykoi.com/`，更新包与 SHA-256 校验值不再经受篡改风险的明文链路传输
+
 ## [v1.6.0] - 2026-12-05
 
 # gohttpserver v1.6.0 🔒

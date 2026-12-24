@@ -104,10 +104,9 @@ var (
 )
 
 // updateServerConfig 是内置的自我更新配置；Bearer 令牌可经 GHS_UPDATE_TOKEN 注入，BaseURL 置空则禁用更新。
-// 更新源同时支持 http/https（明文 HTTP 启动时仅告警）；有条件时建议换成 https:// 以
-// 消除包与 SHA-256 被链路中间人同时替换的风险。
+// 默认更新源使用 HTTPS（https://update.toluckykoi.com/），避免更新包与校验和在传输中被篡改。
 var updateServerConfig = update.Options{
-	BaseURL: "http://update.toluckykoi.com:50003/",
+	BaseURL: "https://update.toluckykoi.com/",
 	App:     "gohttpserver",
 	Channel: "stable",
 	// package_type 必须与 update_core 后台登记一致，否则拿不到包。
